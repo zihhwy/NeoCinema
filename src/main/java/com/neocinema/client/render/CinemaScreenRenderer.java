@@ -124,11 +124,14 @@ public class CinemaScreenRenderer implements BlockEntityRenderer<CinemaScreenBlo
 
         // 1d. Heavy base support feet on left, center, and right so outdoor screens look firmly anchored
         float footY = -border;
-        drawBox(frameConsumer, pose, -halfW - border, footY, -0.55F, -halfW + 0.22F, footY + 0.16F, 0.14F, structLight);
-        drawBox(frameConsumer, pose, halfW - 0.22F, footY, -0.55F, halfW + border, footY + 0.16F, 0.14F, structLight);
+        drawBox(frameConsumer, pose, -halfW - border, footY, -0.55F, -halfW + 0.22F, footY + 0.16F, 0.05F, structLight);
+        drawBox(frameConsumer, pose, halfW - 0.22F, footY, -0.55F, halfW + border, footY + 0.16F, 0.05F, structLight);
         if (screenW >= 6.0F) {
-            drawBox(frameConsumer, pose, -0.25F, footY, -0.55F, 0.25F, footY + 0.16F, 0.14F, structLight);
+            drawBox(frameConsumer, pose, -0.25F, footY, -0.55F, 0.25F, footY + 0.16F, 0.05F, structLight);
         }
+        // Rear receiver junction box behind the controller block (strictly on the back z = -0.44..-0.22 so front canvas is 100% unobstructed!)
+        float ctrlShiftX = (state.screenWidth() % 2 == 0) ? 0.5F : 0.0F;
+        drawBox(frameConsumer, pose, ctrlShiftX - 0.30F, 0.15F, -0.44F, ctrlShiftX + 0.30F, 0.75F, -0.22F, structLight);
 
         // Inner viewable canvas bounds (inset inside the 3D steel bezel)
         float innerX0 = -halfW + 0.06F;
@@ -206,8 +209,15 @@ public class CinemaScreenRenderer implements BlockEntityRenderer<CinemaScreenBlo
                 line2 = "靠近幕布自动恢复同步画面";
                 color1 = 0xAAAAAA;
             } else if (videoPlayer != null && videoPlayer.hasPlaybackError()) {
-                line1 = "⚠ 视频流连接失败";
-                line2 = "请检查流媒体端口 (" + NeoCinemaConfig.COMMON.httpPort.get() + ") 或视频链接";
+                String detail = videoPlayer.getErrorDetail();
+                line1 = state.live() ? "⚠ 直播流连接失败" : "⚠ 视频流连接失败";
+                if (detail != null && !detail.isBlank()) {
+                    line2 = detail;
+                } else if (state.streamUrl().startsWith("neocinema-local://")) {
+                    line2 = "请检查服务端流媒体端口 (" + NeoCinemaConfig.COMMON.httpPort.get() + ") 是否可访问";
+                } else {
+                    line2 = state.live() ? "请确认主播已开播，或点“追上实时”重试" : "请检查视频链接是否有效";
+                }
                 color1 = 0xFF6666;
             } else if (state.hasPlayableStream()) {
                 line1 = "⏳ 正在缓冲同步视频流...";

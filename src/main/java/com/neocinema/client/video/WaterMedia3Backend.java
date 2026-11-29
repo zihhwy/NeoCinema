@@ -13,11 +13,21 @@ import net.neoforged.neoforge.network.PacketDistributor;
 import org.slf4j.Logger;
 import org.watermedia.WaterMedia;
 import org.watermedia.api.codecs.CodecsAPI;
+import org.watermedia.api.platform.Platform;
+import org.watermedia.api.platform.PlatformAPI;
+import org.watermedia.api.platform.PlatformException;
 import org.watermedia.api.player.MRL;
 import org.watermedia.api.player.MediaPlayer;
 import org.watermedia.api.player.PlayerAPI;
+import org.watermedia.api.util.HttpHeaders;
 import org.watermedia.api.util.MediaQuality;
+import org.watermedia.api.util.MediaType;
+import org.watermedia.api.util.Metadata;
 
+import java.net.URI;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -31,6 +41,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class WaterMedia3Backend {
     private static final Logger LOGGER = LogUtils.getLogger();
     private static volatile Thread renderThread;
+    private static final AtomicBoolean LIVE_PLATFORM_REGISTERED = new AtomicBoolean(false);
+    private static volatile String lastPlatformError = "";
 
     private static final long STABILIZE_AFTER_BUFFER_MS = 5000L;
     private static final long HARD_SEEK_COOLDOWN_MS = 6500L;
@@ -49,9 +61,66 @@ public final class WaterMedia3Backend {
 
     public static boolean isReady() {
         try {
-            return WaterMedia.loaded() && CodecsAPI.ffmpegLoaded();
+            boolean ok = WaterMedia.loaded() && CodecsAPI.ffmpegLoaded();
+            if (ok && LIVE_PLATFORM_REGISTERED.compareAndSet(false, true)) {
+                registerNeoCinemaLivePlatform();
+            }
+            return ok;
         } catch (Throwable t) {
             return false;
+        }
+    }
+
+    /**
+     * Registers a custom WATERMeDIA Platform for https://neocinema.live/bilibili/<roomId> so that
+     * Bilibili Live streams receive mandatory Referer + User-Agent + Cookie headers inside FFDecoder!
+     */
+    private static void registerNeoCinemaLivePlatform() {
+        try {
+            PlatformAPI.register(new Platform() {
+                @Override
+                public String name() {
+                    return "NeoCinemaBiliLive";
+                }
+
+                @Override
+                public Resolution resolve(URI uri) throws PlatformException {
+                    if (uri == null || uri.getHost() == null || !uri.getHost().equalsIgnoreCase("neocinema.live")) {
+                        return null;
+                    }
+                    try {
+                        lastPlatformError = "";
+                        LiveStreamResolver.Result r = LiveStreamResolver.resolveBilibiliRoom(uri.toString());
+                        HttpHeaders headers = new HttpHeaders()
+                                .set("User-Agent", r.userAgent())
+                                .set("Referer", r.referer())
+                                .set("Origin", "https://live.bilibili.com")
+                                .set("Accept", "*/*");
+                        if (r.cookie() != null && !r.cookie().isBlank()) {
+                            headers.set("Cookie", r.cookie());
+                        }
+                        Source source = new Source(
+                                MediaType.VIDEO,
+                                null,
+                                new Metadata(r.title(), null, null, 0L, null),
+                                headers,
+                                List.of(new Quality(URI.create(r.url()), 1920, 1080)),
+                                null,
+                                null
+                        );
+                        return new Resolution(Instant.now().plus(Duration.ofMinutes(5)), source);
+                    } catch (LiveStreamResolver.LiveResolveException e) {
+                        lastPlatformError = e.getMessage();
+                        throw new PlatformException("NeoCinemaBiliLive", e.getMessage());
+                    } catch (Exception e) {
+                        lastPlatformError = "B站直播解析异常: " + e.getMessage();
+                        throw new PlatformException("NeoCinemaBiliLive", lastPlatformError);
+                    }
+                }
+            });
+            LOGGER.info("[NeoCinema] Registered NeoCinemaBiliLive platform with HTTP header injection into WATERMeDIA 3.0");
+        } catch (Throwable t) {
+            LOGGER.warn("[NeoCinema] Failed to register NeoCinemaBiliLive platform", t);
         }
     }
 
@@ -65,6 +134,7 @@ public final class WaterMedia3Backend {
 
         private volatile boolean opening = false;
         private volatile boolean playbackError = false;
+        private volatile String errorDetail = "";
         private volatile boolean reportedDuration = false;
         private volatile boolean reportedLive = false;
         private final AtomicBoolean disposed = new AtomicBoolean(false);
@@ -82,10 +152,15 @@ public final class WaterMedia3Backend {
             this.executor = executor;
         }
 
+        public String getErrorDetail() {
+            return errorDetail;
+        }
+
         public void openAsync(String effectiveUrl, CinemaPlaybackState initialState) {
             closeCurrentAsync();
             this.opening = true;
             this.playbackError = false;
+            this.errorDetail = "";
             this.reportedDuration = false;
             this.reportedLive = initialState.live();
             this.currentAppliedSpeed = 1.0f;
@@ -105,12 +180,30 @@ public final class WaterMedia3Backend {
                     }
                     final Thread finalGlThread = glThread;
 
-                    MRL mrl = PlayerAPI.mrl(effectiveUrl);
+                    // Route live.bilibili.com through NeoCinemaBiliLive Platform so FFDecoder gets Referer + User-Agent headers!
+                    isReady();
+                    String targetMrlInput = LiveStreamResolver.isBilibiliLiveUrl(effectiveUrl)
+                            ? LiveStreamResolver.toInternalWaterMediaUri(effectiveUrl)
+                            : effectiveUrl;
+                    if (disposed.get()) return;
+
+                    MRL mrl = PlayerAPI.mrl(targetMrlInput);
+                    // Only reload if returned from cache (not already fetching), so live resync gets a fresh CDN token without double-fetching
+                    if ((initialState.live() || LiveStreamResolver.isBilibiliLiveUrl(effectiveUrl))
+                            && mrl.status() != MRL.Status.FETCHING) {
+                        mrl = mrl.reload();
+                    }
                     mrl.await(25_000L);
                     if (disposed.get()) return;
 
                     if (mrl.sourceCount() <= 0) {
-                        LOGGER.warn("[NeoCinema] WATERMeDIA 3.0 could not find playable sources for {}", effectiveUrl);
+                        LOGGER.warn("[NeoCinema] WATERMeDIA 3.0 could not find playable sources for {}", targetMrlInput);
+                        if (lastPlatformError != null && !lastPlatformError.isBlank()) {
+                            errorDetail = lastPlatformError;
+                        } else {
+                            Throwable ex = mrl.exception();
+                            errorDetail = "解码器无法解析该链接" + (ex != null && ex.getMessage() != null ? ": " + ex.getMessage() : "");
+                        }
                         playbackError = true;
                         opening = false;
                         return;
@@ -176,6 +269,12 @@ public final class WaterMedia3Backend {
                 return;
             }
             if (mp.error()) {
+                if (!this.playbackError) {
+                    Throwable ex = mp.exception();
+                    this.errorDetail = state.live()
+                            ? "直播流播放中断，可点“追上实时”重连"
+                            : ("视频流解码失败" + (ex != null && ex.getMessage() != null ? ": " + ex.getMessage() : ""));
+                }
                 this.playbackError = true;
                 return;
             }

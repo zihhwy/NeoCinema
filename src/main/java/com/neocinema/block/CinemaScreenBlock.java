@@ -12,6 +12,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.context.BlockPlaceContext;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.BaseEntityBlock;
 import net.minecraft.world.level.block.Block;
@@ -26,6 +27,8 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.StateDefinition;
 import net.minecraft.world.level.block.state.properties.DirectionProperty;
 import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.shapes.CollisionContext;
+import net.minecraft.world.phys.shapes.VoxelShape;
 import net.neoforged.neoforge.network.PacketDistributor;
 import org.jetbrains.annotations.Nullable;
 
@@ -33,10 +36,17 @@ import java.util.List;
 
 /**
  * The controller block for a 3D physicalized multi-block projection screen.
+ * Uses RenderShape.INVISIBLE in the world + thin 6/16 panel VoxelShape so the controller block
+ * seamlessly merges into the 3D cinema screen without protruding in front of or occluding the video!
  */
 public class CinemaScreenBlock extends BaseEntityBlock {
     public static final MapCodec<CinemaScreenBlock> CODEC = simpleCodec(CinemaScreenBlock::new);
     public static final DirectionProperty FACING = HorizontalDirectionalBlock.FACING;
+
+    private static final VoxelShape SHAPE_SOUTH = Block.box(0.0D, 0.0D, 10.0D, 16.0D, 16.0D, 16.0D);
+    private static final VoxelShape SHAPE_NORTH = Block.box(0.0D, 0.0D, 0.0D, 16.0D, 16.0D, 6.0D);
+    private static final VoxelShape SHAPE_EAST = Block.box(10.0D, 0.0D, 0.0D, 16.0D, 16.0D, 16.0D);
+    private static final VoxelShape SHAPE_WEST = Block.box(0.0D, 0.0D, 0.0D, 6.0D, 16.0D, 16.0D);
 
     public CinemaScreenBlock(Properties properties) {
         super(properties);
@@ -50,7 +60,29 @@ public class CinemaScreenBlock extends BaseEntityBlock {
 
     @Override
     public RenderShape getRenderShape(BlockState state) {
-        return RenderShape.MODEL;
+        // Rendered seamlessly as part of CinemaScreenRenderer so it never blocks the video canvas!
+        return RenderShape.INVISIBLE;
+    }
+
+    @Override
+    protected VoxelShape getShape(BlockState state, BlockGetter level, BlockPos pos, CollisionContext context) {
+        return switch (state.getValue(FACING)) {
+            case SOUTH -> SHAPE_SOUTH;
+            case NORTH -> SHAPE_NORTH;
+            case EAST -> SHAPE_EAST;
+            case WEST -> SHAPE_WEST;
+            default -> SHAPE_NORTH;
+        };
+    }
+
+    @Override
+    protected boolean propagatesSkylightDown(BlockState state, BlockGetter level, BlockPos pos) {
+        return true;
+    }
+
+    @Override
+    protected float getShadeBrightness(BlockState state, BlockGetter level, BlockPos pos) {
+        return 1.0F;
     }
 
     @Nullable

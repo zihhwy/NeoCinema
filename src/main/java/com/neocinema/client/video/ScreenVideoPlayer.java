@@ -83,6 +83,7 @@ public final class ScreenVideoPlayer {
     private long loadedLiveAnchorMs = -1L;
     private volatile boolean vlcMediaOpened = false;
     private volatile boolean vlcPlaybackError = false;
+    private volatile String vlcErrorDetail = "";
     private volatile boolean vlcReportedDuration = false;
     private long mediaStartWallMs = 0L;
     private long lastHardSeekWallMs = 0L;
@@ -322,7 +323,29 @@ public final class ScreenVideoPlayer {
             ensureVlcCreated();
             if (vlcPlayer == null) return;
 
+            String playUrl = effectiveUrl;
+            String liveReferer = "";
+            String liveUa = "";
+            if (LiveStreamResolver.isBilibiliLiveUrl(effectiveUrl)) {
+                try {
+                    LiveStreamResolver.Result r = LiveStreamResolver.resolveBilibiliRoom(effectiveUrl);
+                    playUrl = r.url();
+                    liveReferer = r.referer();
+                    liveUa = r.userAgent();
+                } catch (LiveStreamResolver.LiveResolveException e) {
+                    vlcErrorDetail = e.getMessage();
+                    vlcPlaybackError = true;
+                    return;
+                }
+            }
+
             List<String> options = new ArrayList<>();
+            if (!liveReferer.isBlank()) {
+                options.add(":http-referrer=" + liveReferer);
+            }
+            if (!liveUa.isBlank()) {
+                options.add(":http-user-agent=" + liveUa);
+            }
             int caching = NeoCinemaConfig.CLIENT.networkCachingMs.get();
             options.add(":network-caching=" + caching);
             if (startPosMs > 500L) {
@@ -342,9 +365,9 @@ public final class ScreenVideoPlayer {
             }
 
             if (state.playing()) {
-                vlcPlayer.media().play(effectiveUrl, options.toArray(String[]::new));
+                vlcPlayer.media().play(playUrl, options.toArray(String[]::new));
             } else {
-                vlcPlayer.media().startPaused(effectiveUrl, options.toArray(String[]::new));
+                vlcPlayer.media().startPaused(playUrl, options.toArray(String[]::new));
             }
         });
     }
@@ -455,6 +478,13 @@ public final class ScreenVideoPlayer {
             return wm3Instance.getVideoHeight();
         }
         return textureHeight;
+    }
+
+    public String getErrorDetail() {
+        if (wm3Instance != null) {
+            return wm3Instance.getErrorDetail();
+        }
+        return vlcErrorDetail;
     }
 
     public boolean hasPlaybackError() {

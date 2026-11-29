@@ -8,9 +8,9 @@
 > [!IMPORTANT]
 > **安装必读（客户端免安装 VLC 外部软件！）**
 > 本模组原生对接 **WATERMeDIA 3.0** 硬件加速解码，玩家电脑**无需安装 VLC 等任何外部播放器软件**！
-> - **服务端 `mods/`（只装 1 个）**：仅放入 [`neocinema-neoforge-1.21.1-1.3.0.jar`](../../releases/latest)（⚠️ 切勿往服务端放 `watermedia`！）
+> - **服务端 `mods/`（只装 1 个）**：仅放入 [`neocinema-neoforge-1.21.1-1.3.1.jar`](../../releases/latest)（⚠️ 切勿往服务端放 `watermedia`！）
 > - **客户端 `mods/`（共装 3 个）**：同时放入以下 3 个模组即可直接进服观影（制作客户端整合包时直接把这 3 个放进 `mods/` 发给玩家即可）：
->   1. [`neocinema-neoforge-1.21.1-1.3.0.jar`](../../releases/latest)（本放映模组）
+>   1. [`neocinema-neoforge-1.21.1-1.3.1.jar`](../../releases/latest)（本放映模组）
 >   2. [**WATERMeDIA: Multimedia API (3.0.x)**](https://modrinth.com/mod/watermedia/versions?g=1.21.1&l=neoforge)（解码框架前置）
 >   3. [**WATERMeDIA: Binaries (3.0.x)**](https://modrinth.com/mod/watermedia-binaries/versions)（解码二进制库前置，必须一起放，否则启动会提示缺少 `watermedia_binaries`）
 

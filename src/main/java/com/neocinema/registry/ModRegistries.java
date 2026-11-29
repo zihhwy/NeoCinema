@@ -34,6 +34,7 @@ public final class ModRegistries {
                     .mapColor(MapColor.COLOR_BLACK)
                     .strength(2.5F, 6.0F)
                     .sound(SoundType.METAL)
+                    .noOcclusion()
                     .lightLevel(state -> 4))
     );
 
