@@ -2,6 +2,8 @@
   "itemGroup.neocinema": "NeoCinema 同步影院",
   "block.neocinema.cinema_screen": "放映幕布控制器",
   "block.neocinema.cinema_screen_part": "放映幕布面板",
+  "block.neocinema.cinema_speaker": "影院音响",
   "item.neocinema.cinema_screen": "放映幕布控制器",
+  "item.neocinema.cinema_speaker": "影院音响",
   "item.neocinema.cinema_remote": "放映遥控器"
 }

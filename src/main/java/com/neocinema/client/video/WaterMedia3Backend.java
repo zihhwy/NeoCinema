@@ -6,20 +6,26 @@ import com.neocinema.config.NeoCinemaConfig;
 import com.neocinema.network.ModNetwork;
 import com.neocinema.sync.CinemaPlaybackState;
 import com.neocinema.sync.ClientClockSync;
+import com.neocinema.sync.SpeakerChannel;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.Mth;
 import net.neoforged.neoforge.network.PacketDistributor;
+import org.lwjgl.openal.AL;
+import org.lwjgl.openal.AL10;
+import org.lwjgl.openal.EXTEfx;
 import org.slf4j.Logger;
 import org.watermedia.WaterMedia;
 import org.watermedia.api.codecs.CodecsAPI;
 import org.watermedia.api.platform.Platform;
 import org.watermedia.api.platform.PlatformAPI;
 import org.watermedia.api.platform.PlatformException;
+import org.watermedia.api.player.ALEngine;
 import org.watermedia.api.player.MRL;
 import org.watermedia.api.player.MediaPlayer;
 import org.watermedia.api.player.PlayerAPI;
+import org.watermedia.api.player.SFXEngine;
 import org.watermedia.api.util.HttpHeaders;
 import org.watermedia.api.util.MediaQuality;
 import org.watermedia.api.util.MediaType;
@@ -29,6 +35,8 @@ import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -140,13 +148,15 @@ public final class WaterMedia3Backend {
         private volatile boolean reportedLive = false;
         private final AtomicBoolean disposed = new AtomicBoolean(false);
         private final AtomicBoolean syncTaskInFlight = new AtomicBoolean(false);
+        private final AtomicBoolean spatialTaskInFlight = new AtomicBoolean(false);
+        private final Map<Integer, Integer> lowPassFilters = new ConcurrentHashMap<>();
 
         private volatile long lastBufferOrSeekWallMs = 0L;
         private volatile float currentAppliedSpeed = 1.0f;
         private volatile float lastRequestedBaseSpeed = 1.0f;
-        private volatile int lastVolume = -1;
         private volatile boolean lastRepeat = false;
         private int tickThrottle = 0;
+        private int spatialThrottle = 0;
 
         public Instance(BlockPos pos, ExecutorService executor) {
             this.pos = pos;
@@ -166,7 +176,6 @@ public final class WaterMedia3Backend {
             this.reportedLive = initialState.live();
             this.currentAppliedSpeed = 1.0f;
             this.lastRequestedBaseSpeed = initialState.effectiveSpeed();
-            this.lastVolume = -1;
             this.lastRepeat = initialState.loop();
             this.lastBufferOrSeekWallMs = System.currentTimeMillis();
 
@@ -211,10 +220,11 @@ public final class WaterMedia3Backend {
                     }
 
                     Minecraft mc = Minecraft.getInstance();
+                    // Enable ALEngine(true) spatial multi-sink mode for 3D Cinema Speakers & wall soundproofing!
                     MediaPlayer mp = PlayerAPI.player(
                             mrl,
                             () -> PlayerAPI.glEngine(finalGlThread, mc),
-                            PlayerAPI::alEngine
+                            () -> PlayerAPI.alEngine(true)
                     );
                     if (mp == null) {
                         playbackError = true;
@@ -222,7 +232,8 @@ public final class WaterMedia3Backend {
                         return;
                     }
 
-                    applyConfiguredQuality(mp);
+                    applyConfiguredQuality(mp, initialState.qualityTier());
+                    mp.volume(100);
 
                     boolean isLiveStream = initialState.live() || mp.live();
                     if (!isLiveStream) {
@@ -257,7 +268,7 @@ public final class WaterMedia3Backend {
             });
         }
 
-        public void tickSyncAndAudio(CinemaPlaybackState state, int targetVolumePercent) {
+        public void tickSyncAndAudio(CinemaPlaybackState state, List<SoundOcclusionHelper.EmitterState> emitters) {
             if (disposed.get() || opening) {
                 return;
             }
@@ -276,12 +287,25 @@ public final class WaterMedia3Backend {
                 return;
             }
 
+            // Update 3D OpenAL multi-speaker positions, L/R/M channels & wall-occlusion filters every 2 ticks (10Hz)
+            spatialThrottle++;
+            if (spatialThrottle >= 2 && emitters != null && !emitters.isEmpty()
+                    && spatialTaskInFlight.compareAndSet(false, true)) {
+                spatialThrottle = 0;
+                this.executor.execute(() -> {
+                    try {
+                        applySpatialEmitters(mp, emitters);
+                    } catch (Throwable ignored) {
+                    } finally {
+                        spatialTaskInFlight.set(false);
+                    }
+                });
+            }
+
             tickThrottle++;
-            int clampedVol = Mth.clamp(targetVolumePercent, 0, 100);
-            boolean volChanged = Math.abs(clampedVol - lastVolume) >= 2 || (clampedVol == 0 && lastVolume != 0);
             boolean speedChanged = Math.abs(state.effectiveSpeed() - lastRequestedBaseSpeed) > 0.005f;
 
-            if (tickThrottle < 10 && !volChanged && !speedChanged && state.playing() == mp.playing()) {
+            if (tickThrottle < 10 && !speedChanged && state.playing() == mp.playing()) {
                 return;
             }
             tickThrottle = 0;
@@ -292,7 +316,7 @@ public final class WaterMedia3Backend {
 
             this.executor.execute(() -> {
                 try {
-                    runOffThreadSync(mp, state, clampedVol);
+                    runOffThreadSync(mp, state);
                 } catch (Exception ignored) {
                 } finally {
                     syncTaskInFlight.set(false);
@@ -300,14 +324,129 @@ public final class WaterMedia3Backend {
             });
         }
 
-        private void runOffThreadSync(MediaPlayer mp, CinemaPlaybackState state, int clampedVol) {
-            if (disposed.get() || this.player != mp) {
+        private void applySpatialEmitters(MediaPlayer mp, List<SoundOcclusionHelper.EmitterState> emitters) {
+            if (disposed.get() || this.player != mp || !mp.spatial() || emitters.isEmpty()) {
+                return;
+            }
+            List<ALEngine.Sink> currentSinks = mp.sinks();
+            if (currentSinks == null || currentSinks.isEmpty()) {
                 return;
             }
 
-            if (Math.abs(clampedVol - lastVolume) >= 2 || (clampedVol == 0 && lastVolume != 0)) {
-                lastVolume = clampedVol;
-                mp.volume(clampedVol);
+            int desiredCount = emitters.size();
+            int existingCount = currentSinks.size();
+
+            // Release excess non-primary sinks if speakers were removed
+            if (existingCount > desiredCount) {
+                for (int i = existingCount - 1; i >= desiredCount; i--) {
+                    ALEngine.Sink s = currentSinks.get(i);
+                    if (!s.primary() && !s.released()) {
+                        cleanupSourceFilter(s.source());
+                        s.release();
+                    }
+                }
+                currentSinks = mp.sinks();
+            } else if (existingCount < desiredCount) {
+                // Allocate additional sinks for newly placed speakers
+                for (int i = existingCount; i < desiredCount; i++) {
+                    mp.addSink(toAlMix(emitters.get(i).channel()));
+                }
+                currentSinks = mp.sinks();
+            }
+
+            int count = Math.min(currentSinks.size(), emitters.size());
+            for (int i = 0; i < count; i++) {
+                ALEngine.Sink sink = currentSinks.get(i);
+                if (sink.released()) continue;
+                SoundOcclusionHelper.EmitterState em = emitters.get(i);
+
+                ALEngine.Mix targetMix = toAlMix(em.channel());
+                if (sink.mix() != targetMix) {
+                    sink.mix(targetMix);
+                }
+
+                final float targetGain = em.finalGain();
+                final float targetHf = em.lowPassGainHf();
+                SFXEngine.SpatialAudio sa = new SFXEngine.SpatialAudio(
+                        em.x(),
+                        em.y(),
+                        em.z(),
+                        1.0f,
+                        256.0f,
+                        0.0f, // rolloff = 0 keeps 100% OpenAL 3D head-oriented stereo panning while we apply exact wall+distance gain!
+                        false,
+                        new SFXEngine.SpatialAudio.Environment() {
+                            @Override
+                            public void process(int alSourceId, SFXEngine.SpatialAudio spatial) {
+                                AL10.alSourcef(alSourceId, AL10.AL_GAIN, targetGain);
+                                applyWallLowPassFilter(alSourceId, targetHf);
+                            }
+
+                            @Override
+                            public void reset(int alSourceId) {
+                                detachWallLowPassFilter(alSourceId);
+                            }
+                        }
+                );
+                sink.spatialAudio(sa);
+            }
+        }
+
+        private void applyWallLowPassFilter(int alSourceId, float gainHf) {
+            try {
+                if (AL.getCapabilities() == null || !AL.getCapabilities().ALC_EXT_EFX) {
+                    return;
+                }
+                if (gainHf >= 0.97f) {
+                    Integer existing = lowPassFilters.get(alSourceId);
+                    if (existing != null) {
+                        AL10.alSourcei(alSourceId, EXTEfx.AL_DIRECT_FILTER, EXTEfx.AL_FILTER_NULL);
+                    }
+                    return;
+                }
+                Integer filterId = lowPassFilters.computeIfAbsent(alSourceId, src -> {
+                    int fid = EXTEfx.alGenFilters();
+                    EXTEfx.alFilteri(fid, EXTEfx.AL_FILTER_TYPE, EXTEfx.AL_FILTER_LOWPASS);
+                    return fid;
+                });
+                EXTEfx.alFilterf(filterId, EXTEfx.AL_LOWPASS_GAIN, 1.0f);
+                EXTEfx.alFilterf(filterId, EXTEfx.AL_LOWPASS_GAINHF, Mth.clamp(gainHf, 0.05f, 1.0f));
+                AL10.alSourcei(alSourceId, EXTEfx.AL_DIRECT_FILTER, filterId);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        private void detachWallLowPassFilter(int alSourceId) {
+            try {
+                if (AL.getCapabilities() != null && AL.getCapabilities().ALC_EXT_EFX && alSourceId > 0) {
+                    AL10.alSourcei(alSourceId, EXTEfx.AL_DIRECT_FILTER, EXTEfx.AL_FILTER_NULL);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        private void cleanupSourceFilter(int alSourceId) {
+            Integer fid = lowPassFilters.remove(alSourceId);
+            if (fid != null) {
+                try {
+                    if (alSourceId > 0) {
+                        AL10.alSourcei(alSourceId, EXTEfx.AL_DIRECT_FILTER, EXTEfx.AL_FILTER_NULL);
+                    }
+                    EXTEfx.alDeleteFilters(fid);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        private static ALEngine.Mix toAlMix(SpeakerChannel ch) {
+            if (ch == SpeakerChannel.LEFT) return ALEngine.Mix.LEFT;
+            if (ch == SpeakerChannel.RIGHT) return ALEngine.Mix.RIGHT;
+            return ALEngine.Mix.MONO;
+        }
+
+        private void runOffThreadSync(MediaPlayer mp, CinemaPlaybackState state) {
+            if (disposed.get() || this.player != mp) {
+                return;
             }
 
             boolean isLive = state.live() || mp.live();
@@ -426,9 +565,11 @@ public final class WaterMedia3Backend {
             }
         }
 
-        private static void applyConfiguredQuality(MediaPlayer mp) {
+        private static void applyConfiguredQuality(MediaPlayer mp, String syncedQualityTier) {
             try {
-                String pref = NeoCinemaConfig.CLIENT.preferredQuality.get();
+                String pref = (syncedQualityTier == null || syncedQualityTier.isBlank())
+                        ? NeoCinemaConfig.CLIENT.preferredQuality.get()
+                        : syncedQualityTier;
                 if ("720P".equalsIgnoreCase(pref)) {
                     mp.quality(MediaQuality.MEDIUM); // height=720
                     mp.scale(1280, 720);
@@ -498,11 +639,20 @@ public final class WaterMedia3Backend {
             MediaPlayer old = this.player;
             this.player = null;
             this.opening = false;
-            if (old != null) {
+            if (old != null || !lowPassFilters.isEmpty()) {
                 this.executor.execute(() -> {
-                    try {
-                        old.release();
-                    } catch (Exception ignored) {
+                    for (Integer fid : lowPassFilters.values()) {
+                        try {
+                            EXTEfx.alDeleteFilters(fid);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    lowPassFilters.clear();
+                    if (old != null) {
+                        try {
+                            old.release();
+                        } catch (Exception ignored) {
+                        }
                     }
                 });
             }

@@ -240,6 +240,7 @@ public final class ModNetwork {
         RESYNC_LIVE,
         UPDATE_SCREEN,
         UPDATE_AUDIO_LOOP,
+        UPDATE_DISPLAY_PREFS,
         REPORT_DURATION,
         REPORT_LIVE,
         REQUEST_LOCAL_FILES
@@ -292,6 +293,11 @@ public final class ModNetwork {
 
         public static CinemaControlActionPayload updateAudioLoop(BlockPos pos, float volume, int range, boolean loop) {
             return new CinemaControlActionPayload(pos, ActionType.UPDATE_AUDIO_LOOP, "", 0L, range, 0, volume, loop);
+        }
+
+        public static CinemaControlActionPayload updateDisplayPrefs(BlockPos pos, String qualityTier, String danmakuMode) {
+            String combined = (qualityTier == null ? "1080P" : qualityTier) + "|" + (danmakuMode == null ? "HALF" : danmakuMode);
+            return new CinemaControlActionPayload(pos, ActionType.UPDATE_DISPLAY_PREFS, combined, 0L, 0, 0, 0f, false);
         }
 
         public static CinemaControlActionPayload reportDuration(BlockPos pos, long durationMs) {
@@ -378,12 +384,26 @@ public final class ModNetwork {
                     case RESYNC_LIVE -> screen.resyncLiveStream();
                     case UPDATE_SCREEN -> screen.updateScreenGeometry(payload.intArg1, payload.intArg2, payload.boolArg);
                     case UPDATE_AUDIO_LOOP -> screen.updateAudioAndLoop(payload.floatArg, payload.intArg1, payload.boolArg);
+                    case UPDATE_DISPLAY_PREFS -> {
+                        String raw = payload.stringArg == null ? "" : payload.stringArg;
+                        int sep = raw.indexOf('|');
+                        String q = sep >= 0 ? raw.substring(0, sep) : raw;
+                        String dm = sep >= 0 ? raw.substring(sep + 1) : "HALF";
+                        screen.updateDisplayPreferences(q, dm);
+                    }
                     case REQUEST_LOCAL_FILES -> PacketDistributor.sendToPlayer(
                             player,
                             new LocalFilesListPayload(payload.pos, LocalMediaHttpServer.getInstance().listAvailableVideos())
                     );
                     default -> {
                     }
+                }
+                // Always echo authoritative state directly back to the acting player too (covers remote users up to 512 blocks away!)
+                if (payload.action != ActionType.REQUEST_LOCAL_FILES) {
+                    PacketDistributor.sendToPlayer(
+                            player,
+                            new CinemaStateSyncPayload(payload.pos, screen.getSnapshot(), System.currentTimeMillis())
+                    );
                 }
             });
         }

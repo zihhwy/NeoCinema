@@ -634,11 +634,47 @@ public class CinemaScreenBlockEntity extends BlockEntity {
     }
 
     private void updateState(CinemaPlaybackState next) {
+        CinemaPlaybackState merged = next.preserveExtrasFrom(this.state);
+        updateStateRaw(merged);
+    }
+
+    private void updateStateRaw(CinemaPlaybackState next) {
         this.state = next;
         this.setChanged();
         if (this.level instanceof ServerLevel serverLevel) {
             serverLevel.sendBlockUpdated(this.worldPosition, getBlockState(), getBlockState(), Block.UPDATE_ALL);
             broadcastToTracking(serverLevel);
+        }
+    }
+
+    public void updateDisplayPreferences(String qualityTier, String danmakuMode) {
+        String normQ = CinemaPlaybackState.normalizeQuality(qualityTier);
+        String normDm = CinemaPlaybackState.normalizeDanmakuMode(danmakuMode);
+        updateStateRaw(this.state.withExtras(normQ, normDm, this.state.speakers(), this.state.revision() + 1L));
+    }
+
+    public void upsertSpeaker(BlockPos speakerPos, com.neocinema.sync.SpeakerChannel channel) {
+        if (speakerPos == null || channel == null) return;
+        java.util.List<com.neocinema.sync.SpeakerBinding> list = new java.util.ArrayList<>(this.state.speakers());
+        boolean replaced = false;
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).pos().equals(speakerPos)) {
+                list.set(i, new com.neocinema.sync.SpeakerBinding(speakerPos.immutable(), channel));
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced && list.size() < CinemaPlaybackState.MAX_SPEAKERS) {
+            list.add(new com.neocinema.sync.SpeakerBinding(speakerPos.immutable(), channel));
+        }
+        updateStateRaw(this.state.withExtras(this.state.qualityTier(), this.state.danmakuMode(), list, this.state.revision() + 1L));
+    }
+
+    public void removeSpeaker(BlockPos speakerPos) {
+        if (speakerPos == null || this.state.speakers().isEmpty()) return;
+        java.util.List<com.neocinema.sync.SpeakerBinding> list = new java.util.ArrayList<>(this.state.speakers());
+        if (list.removeIf(sb -> sb.pos().equals(speakerPos))) {
+            updateStateRaw(this.state.withExtras(this.state.qualityTier(), this.state.danmakuMode(), list, this.state.revision() + 1L));
         }
     }
 

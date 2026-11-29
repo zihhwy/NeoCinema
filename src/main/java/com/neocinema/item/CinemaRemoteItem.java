@@ -3,7 +3,10 @@ package com.neocinema.item;
 import com.neocinema.block.CinemaScreenBlock;
 import com.neocinema.block.CinemaScreenBlockEntity;
 import com.neocinema.block.CinemaScreenPartBlock;
+import com.neocinema.block.CinemaSpeakerBlock;
+import com.neocinema.block.CinemaSpeakerBlockEntity;
 import com.neocinema.config.NeoCinemaConfig;
+import com.neocinema.sync.SpeakerChannel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.Registries;
@@ -75,6 +78,40 @@ public class CinemaRemoteItem extends Item {
                 level.playSound(null, player.blockPosition(), SoundEvents.EXPERIENCE_ORB_PICKUP, SoundSource.PLAYERS, 0.7F, 1.3F);
                 player.displayClientMessage(Component.literal(
                         "§a✔ 遥控器已成功配对放映幕布 §f[" + targetControllerPos.toShortString() + "] §7(右键远程打开面板 / Shift+右键快捷暂停)"),
+                        true
+                );
+            }
+            return InteractionResult.sidedSuccess(level.isClientSide);
+        }
+
+        // Right-clicking a CinemaSpeakerBlock with a paired remote binds that speaker to the remote's paired screen!
+        if (state.getBlock() instanceof CinemaSpeakerBlock) {
+            ItemStack stack = context.getItemInHand();
+            if (!isPaired(stack)) {
+                if (!level.isClientSide) {
+                    player.displayClientMessage(Component.literal("§e请先拿遥控器对准【放映幕布】右键配对，再来右键绑定音响！"), true);
+                }
+                return InteractionResult.sidedSuccess(level.isClientSide);
+            }
+            if (!level.isClientSide && level instanceof ServerLevel serverLevel
+                    && level.getBlockEntity(clickedPos) instanceof CinemaSpeakerBlockEntity speakerBe) {
+                int requiredPerm = NeoCinemaConfig.COMMON.controlPermissionLevel.get();
+                if (!player.hasPermissions(requiredPerm)) {
+                    player.displayClientMessage(Component.literal("§c[NeoCinema] 你没有绑定影院音响的权限！"), true);
+                    return InteractionResult.CONSUME;
+                }
+                CompoundTag tag = stack.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).copyTag();
+                BlockPos pairedScreenPos = new BlockPos(tag.getInt(TAG_X), tag.getInt(TAG_Y), tag.getInt(TAG_Z));
+                SpeakerChannel ch = speakerBe.getChannel();
+                if (serverLevel.isLoaded(pairedScreenPos)
+                        && serverLevel.getBlockEntity(pairedScreenPos) instanceof CinemaScreenBlockEntity screenBe) {
+                    ch = CinemaSpeakerBlock.inferChannelForPosition(screenBe, clickedPos);
+                }
+                speakerBe.bindToScreen(pairedScreenPos, ch);
+                level.playSound(null, clickedPos, SoundEvents.EXPERIENCE_ORB_PICKUP, SoundSource.BLOCKS, 0.7F, 1.35F);
+                player.displayClientMessage(Component.literal(
+                        "§a✔ 已将该音响绑定至幕布 §f[" + pairedScreenPos.toShortString() + "] §7· 声道: "
+                                + ch.coloredLabel() + " §8(空手右键音响可改声道)"),
                         true
                 );
             }

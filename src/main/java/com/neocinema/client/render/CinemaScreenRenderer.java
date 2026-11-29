@@ -191,7 +191,7 @@ public class CinemaScreenRenderer implements BlockEntityRenderer<CinemaScreenBlo
 
         // 4. Render Bilibili VOD / Live / Multiplayer Danmaku strictly clipped within [innerX0, innerX1]
         if (frontVisible && NeoCinemaConfig.CLIENT.enableRendering.get()) {
-            String dmMode = NeoCinemaConfig.CLIENT.danmakuMode.get();
+            String dmMode = state.danmakuMode();
             if (!"OFF".equalsIgnoreCase(dmMode)) {
                 boolean fullScreenDm = "FULL".equalsIgnoreCase(dmMode);
                 long mediaNowMs = state.computePositionMs(ClientClockSync.estimatedServerTimeMs());

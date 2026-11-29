@@ -80,6 +80,7 @@ public final class ScreenVideoPlayer {
 
     private String loadedEffectiveUrl = "";
     private String loadedAudioSlaveUrl = "";
+    private String loadedQualityTier = "";
     private long loadedLiveAnchorMs = -1L;
     private volatile boolean forceReloadNextTick = false;
 
@@ -119,9 +120,11 @@ public final class ScreenVideoPlayer {
             return;
         }
 
-        double distToScreen = computeDistanceToScreen(player.getEyePosition(), facing, state.screenWidth(), state.screenHeight());
+        Vec3 earPos = player.getEyePosition();
+        double distToScreen = computeDistanceToScreen(earPos, facing, state.screenWidth(), state.screenHeight());
+        double distToSpeakers = SoundOcclusionHelper.minDistanceToAnyEmitter(pos, state, earPos);
         int maxDist = NeoCinemaConfig.CLIENT.maxDecodeDistance.get();
-        if (distToScreen > maxDist) {
+        if (Math.min(distToScreen, distToSpeakers) > maxDist) {
             if (!suspendedByDistance && !loadedEffectiveUrl.isEmpty()) {
                 suspendedByDistance = true;
                 stopInternalAsync();
@@ -147,8 +150,6 @@ public final class ScreenVideoPlayer {
             return;
         }
 
-        int spatialVolPercent = computeSpatialVolumePercent(state, distToScreen);
-
         // --- Backend 1: Native WATERMeDIA 3.0 (No VLC required!) ---
         if (isWaterMedia3Available()) {
             if (wm3Instance == null) {
@@ -156,18 +157,25 @@ public final class ScreenVideoPlayer {
             }
             boolean liveReloadRequested = state.live() && state.playing()
                     && loadedLiveAnchorMs > 0L && loadedLiveAnchorMs != state.anchorServerTimeMs();
-            boolean forceReload = this.forceReloadNextTick;
+            boolean qualityChanged = !loadedQualityTier.isEmpty() && !loadedQualityTier.equalsIgnoreCase(state.qualityTier());
+            boolean forceReload = this.forceReloadNextTick || qualityChanged;
             if (!effectiveUrl.equals(loadedEffectiveUrl) || liveReloadRequested || forceReload) {
                 this.forceReloadNextTick = false;
                 loadedEffectiveUrl = effectiveUrl;
                 loadedAudioSlaveUrl = state.audioSlaveUrl();
+                loadedQualityTier = state.qualityTier();
                 loadedLiveAnchorMs = state.anchorServerTimeMs();
                 wm3Instance.openAsync(effectiveUrl, state, forceReload);
                 return;
             }
-            wm3Instance.tickSyncAndAudio(state, Math.min(100, spatialVolPercent));
+            List<SoundOcclusionHelper.EmitterState> emitters = SoundOcclusionHelper.buildEmitters(
+                    mc.level, pos, facing, state, earPos
+            );
+            wm3Instance.tickSyncAndAudio(state, emitters);
             return;
         }
+
+        int spatialVolPercent = computeSpatialVolumePercent(state, distToScreen);
 
         // --- Backend 2: Fallback VLCJ ---
         if (!VlcRuntimeManager.isAvailable()) {

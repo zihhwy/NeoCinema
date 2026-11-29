@@ -2,6 +2,8 @@
   "itemGroup.neocinema": "NeoCinema",
   "block.neocinema.cinema_screen": "Cinema Screen Controller",
   "block.neocinema.cinema_screen_part": "Cinema Screen Panel",
+  "block.neocinema.cinema_speaker": "Cinema Surround Speaker",
   "item.neocinema.cinema_screen": "Cinema Screen Controller",
+  "item.neocinema.cinema_speaker": "Cinema Surround Speaker",
   "item.neocinema.cinema_remote": "Cinema Remote Control"
 }

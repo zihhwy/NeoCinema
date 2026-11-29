@@ -4,6 +4,8 @@ import com.neocinema.NeoCinemaMod;
 import com.neocinema.block.CinemaScreenBlock;
 import com.neocinema.block.CinemaScreenBlockEntity;
 import com.neocinema.block.CinemaScreenPartBlock;
+import com.neocinema.block.CinemaSpeakerBlock;
+import com.neocinema.block.CinemaSpeakerBlockEntity;
 import com.neocinema.item.CinemaRemoteItem;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
@@ -54,6 +56,21 @@ public final class ModRegistries {
             new Item.Properties()
     );
 
+    public static final DeferredBlock<CinemaSpeakerBlock> CINEMA_SPEAKER_BLOCK = BLOCKS.register(
+            "cinema_speaker",
+            () -> new CinemaSpeakerBlock(BlockBehaviour.Properties.of()
+                    .mapColor(MapColor.COLOR_BLACK)
+                    .strength(2.0F, 5.0F)
+                    .sound(SoundType.WOOD)
+                    .noOcclusion())
+    );
+
+    public static final DeferredItem<BlockItem> CINEMA_SPEAKER_ITEM = ITEMS.registerSimpleBlockItem(
+            "cinema_speaker",
+            CINEMA_SPEAKER_BLOCK,
+            new Item.Properties()
+    );
+
     public static final DeferredItem<CinemaRemoteItem> CINEMA_REMOTE_ITEM = ITEMS.register(
             "cinema_remote",
             () -> new CinemaRemoteItem(new Item.Properties().stacksTo(1))
@@ -69,6 +86,16 @@ public final class ModRegistries {
                     ).build(null)
             );
 
+    @SuppressWarnings("DataFlowIssue")
+    public static final DeferredHolder<BlockEntityType<?>, BlockEntityType<CinemaSpeakerBlockEntity>> CINEMA_SPEAKER_BE =
+            BLOCK_ENTITIES.register(
+                    "cinema_speaker",
+                    () -> BlockEntityType.Builder.of(
+                            CinemaSpeakerBlockEntity::new,
+                            CINEMA_SPEAKER_BLOCK.get()
+                    ).build(null)
+            );
+
     public static final DeferredHolder<CreativeModeTab, CreativeModeTab> NEOCINEMA_TAB = CREATIVE_TABS.register(
             "neocinema",
             () -> CreativeModeTab.builder()
@@ -76,6 +103,7 @@ public final class ModRegistries {
                     .icon(() -> CINEMA_SCREEN_ITEM.get().getDefaultInstance())
                     .displayItems((params, output) -> {
                         output.accept(CINEMA_SCREEN_ITEM.get());
+                        output.accept(CINEMA_SPEAKER_ITEM.get());
                         output.accept(CINEMA_REMOTE_ITEM.get());
                     })
                     .build()
