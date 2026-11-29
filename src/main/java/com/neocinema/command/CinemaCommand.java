@@ -1,0 +1,169 @@
+package com.neocinema.command;
+
+import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.arguments.FloatArgumentType;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import com.neocinema.block.CinemaScreenBlockEntity;
+import com.neocinema.config.NeoCinemaConfig;
+import com.neocinema.server.LocalMediaHttpServer;
+import com.neocinema.sync.CinemaPlaybackState;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.Commands;
+import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
+import net.minecraft.core.BlockPos;
+import net.minecraft.network.chat.Component;
+import net.minecraft.world.level.block.entity.BlockEntity;
+
+import java.util.List;
+
+/**
+ * Registers /cinema server commands for listing local videos and controlling screens remotely or via command blocks.
+ */
+public final class CinemaCommand {
+    private CinemaCommand() {
+    }
+
+    public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
+        dispatcher.register(Commands.literal("cinema")
+                .requires(src -> src.hasPermission(NeoCinemaConfig.COMMON.controlPermissionLevel.get()))
+                .then(Commands.literal("list")
+                        .executes(ctx -> {
+                            List<String> files = LocalMediaHttpServer.getInstance().listAvailableVideos();
+                            if (files.isEmpty()) {
+                                ctx.getSource().sendSuccess(() -> Component.literal(
+                                        "§e[NeoCinema] 服务端目录 (" + NeoCinemaConfig.COMMON.localMediaDir.get() + ") 暂无视频文件。"), false);
+                            } else {
+                                StringBuilder sb = new StringBuilder("§a[NeoCinema] 服务端本地视频列表 (共 ").append(files.size()).append(" 个):");
+                                for (String f : files) {
+                                    sb.append("\n §7- §f").append(f).append(" §8(播放参数: local:").append(f).append(")");
+                                }
+                                ctx.getSource().sendSuccess(() -> Component.literal(sb.toString()), false);
+                            }
+                            return files.size();
+                        }))
+                .then(Commands.literal("play")
+                        .then(Commands.argument("pos", BlockPosArgument.blockPos())
+                                .then(Commands.argument("source", StringArgumentType.greedyString())
+                                        .executes(ctx -> {
+                                            BlockPos pos = BlockPosArgument.getLoadedBlockPos(ctx, "pos");
+                                            String source = StringArgumentType.getString(ctx, "source");
+                                            CinemaScreenBlockEntity screen = getScreen(ctx.getSource(), pos);
+                                            if (screen == null) return 0;
+                                            screen.loadAndPlay(source);
+                                            ctx.getSource().sendSuccess(() -> Component.literal(
+                                                    "§a[NeoCinema] 已向幕布 (" + pos.toShortString() + ") 发送播放请求: §f" + source), true);
+                                            return 1;
+                                        }))))
+                .then(Commands.literal("pause")
+                        .then(Commands.argument("pos", BlockPosArgument.blockPos())
+                                .executes(ctx -> {
+                                    BlockPos pos = BlockPosArgument.getLoadedBlockPos(ctx, "pos");
+                                    CinemaScreenBlockEntity screen = getScreen(ctx.getSource(), pos);
+                                    if (screen == null) return 0;
+                                    screen.pause();
+                                    ctx.getSource().sendSuccess(() -> Component.literal("§e[NeoCinema] 已暂停播放"), true);
+                                    return 1;
+                                })))
+                .then(Commands.literal("resume")
+                        .then(Commands.argument("pos", BlockPosArgument.blockPos())
+                                .executes(ctx -> {
+                                    BlockPos pos = BlockPosArgument.getLoadedBlockPos(ctx, "pos");
+                                    CinemaScreenBlockEntity screen = getScreen(ctx.getSource(), pos);
+                                    if (screen == null) return 0;
+                                    screen.resume();
+                                    ctx.getSource().sendSuccess(() -> Component.literal("§a[NeoCinema] 已继续同步播放"), true);
+                                    return 1;
+                                })))
+                .then(Commands.literal("stop")
+                        .then(Commands.argument("pos", BlockPosArgument.blockPos())
+                                .executes(ctx -> {
+                                    BlockPos pos = BlockPosArgument.getLoadedBlockPos(ctx, "pos");
+                                    CinemaScreenBlockEntity screen = getScreen(ctx.getSource(), pos);
+                                    if (screen == null) return 0;
+                                    screen.stop();
+                                    ctx.getSource().sendSuccess(() -> Component.literal("§c[NeoCinema] 已停止放映"), true);
+                                    return 1;
+                                })))
+                .then(Commands.literal("seek")
+                        .then(Commands.argument("pos", BlockPosArgument.blockPos())
+                                .then(Commands.argument("seconds", IntegerArgumentType.integer(0))
+                                        .executes(ctx -> {
+                                            BlockPos pos = BlockPosArgument.getLoadedBlockPos(ctx, "pos");
+                                            int seconds = IntegerArgumentType.getInteger(ctx, "seconds");
+                                            CinemaScreenBlockEntity screen = getScreen(ctx.getSource(), pos);
+                                            if (screen == null) return 0;
+                                            screen.seek(seconds * 1000L);
+                                            ctx.getSource().sendSuccess(() -> Component.literal(
+                                                    "§a[NeoCinema] 全服进度已同步跳转至 " + formatTime(seconds * 1000L)), true);
+                                            return 1;
+                                        }))))
+                .then(Commands.literal("size")
+                        .then(Commands.argument("pos", BlockPosArgument.blockPos())
+                                .then(Commands.argument("width", IntegerArgumentType.integer(1, 64))
+                                        .then(Commands.argument("height", IntegerArgumentType.integer(1, 36))
+                                                .executes(ctx -> {
+                                                    BlockPos pos = BlockPosArgument.getLoadedBlockPos(ctx, "pos");
+                                                    int w = IntegerArgumentType.getInteger(ctx, "width");
+                                                    int h = IntegerArgumentType.getInteger(ctx, "height");
+                                                    CinemaScreenBlockEntity screen = getScreen(ctx.getSource(), pos);
+                                                    if (screen == null) return 0;
+                                                    screen.updateScreenGeometry(w, h, screen.getSnapshot().keepAspectRatio());
+                                                    ctx.getSource().sendSuccess(() -> Component.literal(
+                                                            "§a[NeoCinema] 幕布尺寸已调整为 " + w + "x" + h + " 格"), true);
+                                                    return 1;
+                                                })))))
+                .then(Commands.literal("volume")
+                        .then(Commands.argument("pos", BlockPosArgument.blockPos())
+                                .then(Commands.argument("volume", FloatArgumentType.floatArg(0.0f, 2.0f))
+                                        .executes(ctx -> {
+                                            BlockPos pos = BlockPosArgument.getLoadedBlockPos(ctx, "pos");
+                                            float vol = FloatArgumentType.getFloat(ctx, "volume");
+                                            CinemaScreenBlockEntity screen = getScreen(ctx.getSource(), pos);
+                                            if (screen == null) return 0;
+                                            CinemaPlaybackState st = screen.getSnapshot();
+                                            screen.updateAudioAndLoop(vol, st.audioRange(), st.loop());
+                                            ctx.getSource().sendSuccess(() -> Component.literal(
+                                                    "§a[NeoCinema] 幕布音量已设置为 " + Math.round(vol * 100) + "%"), true);
+                                            return 1;
+                                        }))))
+                .then(Commands.literal("status")
+                        .then(Commands.argument("pos", BlockPosArgument.blockPos())
+                                .executes(ctx -> {
+                                    BlockPos pos = BlockPosArgument.getLoadedBlockPos(ctx, "pos");
+                                    CinemaScreenBlockEntity screen = getScreen(ctx.getSource(), pos);
+                                    if (screen == null) return 0;
+                                    CinemaPlaybackState st = screen.getSnapshot();
+                                    long cur = st.computePositionMs(System.currentTimeMillis());
+                                    String msg = "§b[NeoCinema] 幕布状态 (" + pos.toShortString() + "):\n"
+                                            + " §7标题: §f" + (st.title().isBlank() ? "空闲" : st.title()) + "\n"
+                                            + " §7状态: " + (st.resolving() ? "§e解析中" : (st.playing() ? "§a播放中" : "§6已暂停/停止")) + "\n"
+                                            + " §7同步进度: §f" + formatTime(cur) + " / " + (st.durationMs() > 0 ? formatTime(st.durationMs()) : "未知/直播") + "\n"
+                                            + " §7幕布尺寸: §f" + st.screenWidth() + "x" + st.screenHeight()
+                                            + " (音量 " + Math.round(st.volume() * 100) + "%, 范围 " + st.audioRange() + "格)";
+                                    ctx.getSource().sendSuccess(() -> Component.literal(msg), false);
+                                    return 1;
+                                })))
+        );
+    }
+
+    private static CinemaScreenBlockEntity getScreen(CommandSourceStack source, BlockPos pos) {
+        BlockEntity be = source.getLevel().getBlockEntity(pos);
+        if (be instanceof CinemaScreenBlockEntity screen) {
+            return screen;
+        }
+        source.sendFailure(Component.literal("§c[NeoCinema] 坐标 " + pos.toShortString() + " 处不是放映幕布控制器方块！"));
+        return null;
+    }
+
+    public static String formatTime(long ms) {
+        long totalSec = Math.max(0L, ms / 1000L);
+        long hours = totalSec / 3600L;
+        long mins = (totalSec % 3600L) / 60L;
+        long secs = totalSec % 60L;
+        if (hours > 0) {
+            return String.format("%d:%02d:%02d", hours, mins, secs);
+        }
+        return String.format("%02d:%02d", mins, secs);
+    }
+}

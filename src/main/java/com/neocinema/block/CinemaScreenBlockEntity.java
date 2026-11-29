@@ -1,0 +1,513 @@
+package com.neocinema.block;
+
+import com.neocinema.config.NeoCinemaConfig;
+import com.neocinema.network.ModNetwork;
+import com.neocinema.registry.ModRegistries;
+import com.neocinema.server.MediaSourceResolver;
+import com.neocinema.sync.CinemaPlaybackState;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ClientGamePacketListener;
+import net.minecraft.network.protocol.game.ClientboundBlockEntityDataPacket;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.util.Mth;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.neoforged.neoforge.network.PacketDistributor;
+import org.jetbrains.annotations.Nullable;
+
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Authoritative server-side playback state holder for a 3D cinema screen.
+ * Maintains anchorServerTimeMs + pausedPositionMs so all players compute the exact same playback millisecond.
+ */
+public class CinemaScreenBlockEntity extends BlockEntity {
+    private CinemaPlaybackState state = CinemaPlaybackState.empty();
+    private final AtomicLong resolveTaskCounter = new AtomicLong(0L);
+    private int syncHeartbeatTicks = 0;
+    private boolean restoredNeedsReResolve = false;
+
+    public CinemaScreenBlockEntity(BlockPos pos, BlockState blockState) {
+        super(ModRegistries.CINEMA_SCREEN_BE.get(), pos, blockState);
+    }
+
+    public CinemaPlaybackState getSnapshot() {
+        return this.state;
+    }
+
+    public static void serverTick(Level level, BlockPos pos, BlockState blockState, CinemaScreenBlockEntity be) {
+        if (!(level instanceof ServerLevel serverLevel)) {
+            return;
+        }
+
+        // If world reloaded with a local file (whose HMAC secret regenerated on server restart), refresh its stream URL seamlessly
+        if (be.restoredNeedsReResolve) {
+            be.restoredNeedsReResolve = false;
+            if (!be.state.rawInput().isBlank()) {
+                long resumePos = be.state.computePositionMs(System.currentTimeMillis());
+                boolean wasPlaying = be.state.playing();
+                be.reResolveRestoredSource(be.state.rawInput(), resumePos, wasPlaying);
+                return;
+            }
+        }
+
+        if (be.state.playing()) {
+            long now = System.currentTimeMillis();
+            // Auto-stop at end of video when duration is known and loop is disabled
+            if (!be.state.loop() && be.state.durationMs() > 0L) {
+                long elapsed = now - be.state.anchorServerTimeMs();
+                long currentPos = be.state.pausedPositionMs() + elapsed;
+                if (currentPos >= be.state.durationMs() + 500L) {
+                    be.updateState(new CinemaPlaybackState(
+                            be.state.rawInput(),
+                            be.state.title(),
+                            be.state.streamUrl(),
+                            be.state.audioSlaveUrl(),
+                            be.state.httpReferer(),
+                            be.state.httpUserAgent(),
+                            false,
+                            0L,
+                            now,
+                            be.state.durationMs(),
+                            false,
+                            false,
+                            "",
+                            be.state.screenWidth(),
+                            be.state.screenHeight(),
+                            be.state.keepAspectRatio(),
+                            be.state.volume(),
+                            be.state.audioRange(),
+                            be.state.revision() + 1L
+                    ));
+                    return;
+                }
+            }
+
+            // Periodic heartbeat every 100 ticks (5s) to keep all viewers tightly synchronized
+            be.syncHeartbeatTicks++;
+            if (be.syncHeartbeatTicks >= 100) {
+                be.syncHeartbeatTicks = 0;
+                be.broadcastToTracking(serverLevel);
+            }
+        } else {
+            be.syncHeartbeatTicks = 0;
+        }
+    }
+
+    public void loadAndPlay(String rawInput) {
+        if (this.level == null || this.level.isClientSide) {
+            return;
+        }
+        String trimmed = rawInput == null ? "" : rawInput.trim();
+        if (trimmed.isEmpty()) {
+            stop();
+            return;
+        }
+
+        long taskId = this.resolveTaskCounter.incrementAndGet();
+        long now = System.currentTimeMillis();
+
+        // Immediately broadcast "resolving" status so all players see feedback on screen
+        updateState(new CinemaPlaybackState(
+                trimmed,
+                "正在解析媒体源...",
+                "",
+                "",
+                "",
+                "",
+                false,
+                0L,
+                now,
+                0L,
+                this.state.loop(),
+                true,
+                "",
+                this.state.screenWidth(),
+                this.state.screenHeight(),
+                this.state.keepAspectRatio(),
+                this.state.volume(),
+                this.state.audioRange(),
+                this.state.revision() + 1L
+        ));
+
+        MinecraftServer server = this.level.getServer();
+        MediaSourceResolver.resolveAsync(trimmed).whenComplete((result, throwable) -> {
+            if (server == null) return;
+            server.execute(() -> {
+                if (this.isRemoved() || this.resolveTaskCounter.get() != taskId) {
+                    return;
+                }
+                long finishNow = System.currentTimeMillis();
+                if (throwable != null || result == null || !result.success()) {
+                    String errMsg = throwable != null
+                            ? ("解析异常: " + throwable.getMessage())
+                            : (result != null ? result.errorMessage() : "未知错误");
+                    updateState(new CinemaPlaybackState(
+                            trimmed,
+                            trimmed,
+                            "",
+                            "",
+                            "",
+                            "",
+                            false,
+                            0L,
+                            finishNow,
+                            0L,
+                            this.state.loop(),
+                            false,
+                            errMsg,
+                            this.state.screenWidth(),
+                            this.state.screenHeight(),
+                            this.state.keepAspectRatio(),
+                            this.state.volume(),
+                            this.state.audioRange(),
+                            this.state.revision() + 1L
+                    ));
+                    return;
+                }
+
+                // Start playing from 00:00 synchronously across all clients (small 250ms lead-in helps smooth simultaneous start)
+                updateState(new CinemaPlaybackState(
+                        trimmed,
+                        result.title(),
+                        result.videoUrl(),
+                        result.audioSlaveUrl(),
+                        result.httpReferer(),
+                        result.httpUserAgent(),
+                        true,
+                        0L,
+                        finishNow,
+                        result.durationMs(),
+                        this.state.loop(),
+                        false,
+                        "",
+                        this.state.screenWidth(),
+                        this.state.screenHeight(),
+                        this.state.keepAspectRatio(),
+                        this.state.volume(),
+                        this.state.audioRange(),
+                        this.state.revision() + 1L
+                ));
+            });
+        });
+    }
+
+    private void reResolveRestoredSource(String rawInput, long resumePosMs, boolean resumePlaying) {
+        if (this.level == null || this.level.isClientSide) return;
+        long taskId = this.resolveTaskCounter.incrementAndGet();
+        MinecraftServer server = this.level.getServer();
+        MediaSourceResolver.resolveAsync(rawInput).whenComplete((result, throwable) -> {
+            if (server == null) return;
+            server.execute(() -> {
+                if (this.isRemoved() || this.resolveTaskCounter.get() != taskId || result == null || !result.success()) {
+                    return;
+                }
+                long now = System.currentTimeMillis();
+                updateState(new CinemaPlaybackState(
+                        rawInput,
+                        result.title(),
+                        result.videoUrl(),
+                        result.audioSlaveUrl(),
+                        result.httpReferer(),
+                        result.httpUserAgent(),
+                        resumePlaying,
+                        resumePosMs,
+                        now,
+                        result.durationMs() > 0 ? result.durationMs() : this.state.durationMs(),
+                        this.state.loop(),
+                        false,
+                        "",
+                        this.state.screenWidth(),
+                        this.state.screenHeight(),
+                        this.state.keepAspectRatio(),
+                        this.state.volume(),
+                        this.state.audioRange(),
+                        this.state.revision() + 1L
+                ));
+            });
+        });
+    }
+
+    public void pause() {
+        if (!this.state.playing()) return;
+        long now = System.currentTimeMillis();
+        long exactPos = this.state.computePositionMs(now);
+        updateState(new CinemaPlaybackState(
+                this.state.rawInput(),
+                this.state.title(),
+                this.state.streamUrl(),
+                this.state.audioSlaveUrl(),
+                this.state.httpReferer(),
+                this.state.httpUserAgent(),
+                false,
+                exactPos,
+                now,
+                this.state.durationMs(),
+                this.state.loop(),
+                false,
+                this.state.errorMessage(),
+                this.state.screenWidth(),
+                this.state.screenHeight(),
+                this.state.keepAspectRatio(),
+                this.state.volume(),
+                this.state.audioRange(),
+                this.state.revision() + 1L
+        ));
+    }
+
+    public void resume() {
+        if (this.state.playing()) return;
+        if (this.state.streamUrl().isBlank()) {
+            if (!this.state.rawInput().isBlank()) {
+                loadAndPlay(this.state.rawInput());
+            }
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long startFrom = this.state.pausedPositionMs();
+        if (this.state.durationMs() > 0L && startFrom >= this.state.durationMs() - 500L) {
+            startFrom = 0L;
+        }
+        updateState(new CinemaPlaybackState(
+                this.state.rawInput(),
+                this.state.title(),
+                this.state.streamUrl(),
+                this.state.audioSlaveUrl(),
+                this.state.httpReferer(),
+                this.state.httpUserAgent(),
+                true,
+                startFrom,
+                now,
+                this.state.durationMs(),
+                this.state.loop(),
+                false,
+                "",
+                this.state.screenWidth(),
+                this.state.screenHeight(),
+                this.state.keepAspectRatio(),
+                this.state.volume(),
+                this.state.audioRange(),
+                this.state.revision() + 1L
+        ));
+    }
+
+    public void togglePlayPause() {
+        if (this.state.playing()) {
+            pause();
+        } else {
+            resume();
+        }
+    }
+
+    public void stop() {
+        this.resolveTaskCounter.incrementAndGet();
+        long now = System.currentTimeMillis();
+        updateState(new CinemaPlaybackState(
+                this.state.rawInput(),
+                "",
+                "",
+                "",
+                "",
+                "",
+                false,
+                0L,
+                now,
+                0L,
+                this.state.loop(),
+                false,
+                "",
+                this.state.screenWidth(),
+                this.state.screenHeight(),
+                this.state.keepAspectRatio(),
+                this.state.volume(),
+                this.state.audioRange(),
+                this.state.revision() + 1L
+        ));
+    }
+
+    public void seek(long targetMs) {
+        if (this.state.streamUrl().isBlank()) return;
+        long clamped = Math.max(0L, targetMs);
+        if (this.state.durationMs() > 0L) {
+            clamped = Math.min(clamped, this.state.durationMs());
+        }
+        long now = System.currentTimeMillis();
+        updateState(new CinemaPlaybackState(
+                this.state.rawInput(),
+                this.state.title(),
+                this.state.streamUrl(),
+                this.state.audioSlaveUrl(),
+                this.state.httpReferer(),
+                this.state.httpUserAgent(),
+                this.state.playing(),
+                clamped,
+                now,
+                this.state.durationMs(),
+                this.state.loop(),
+                this.state.resolving(),
+                this.state.errorMessage(),
+                this.state.screenWidth(),
+                this.state.screenHeight(),
+                this.state.keepAspectRatio(),
+                this.state.volume(),
+                this.state.audioRange(),
+                this.state.revision() + 1L
+        ));
+    }
+
+    public void updateScreenGeometry(int width, int height, boolean keepAspect) {
+        int maxW = NeoCinemaConfig.COMMON.maxScreenWidth.get();
+        int maxH = NeoCinemaConfig.COMMON.maxScreenHeight.get();
+        int clampedW = Mth.clamp(width, 1, maxW);
+        int clampedH = Mth.clamp(height, 1, maxH);
+        updateState(new CinemaPlaybackState(
+                this.state.rawInput(),
+                this.state.title(),
+                this.state.streamUrl(),
+                this.state.audioSlaveUrl(),
+                this.state.httpReferer(),
+                this.state.httpUserAgent(),
+                this.state.playing(),
+                this.state.pausedPositionMs(),
+                this.state.anchorServerTimeMs(),
+                this.state.durationMs(),
+                this.state.loop(),
+                this.state.resolving(),
+                this.state.errorMessage(),
+                clampedW,
+                clampedH,
+                keepAspect,
+                this.state.volume(),
+                this.state.audioRange(),
+                this.state.revision() + 1L
+        ));
+    }
+
+    public void updateAudioAndLoop(float volume, int audioRange, boolean loop) {
+        float clampedVol = Mth.clamp(volume, 0.0f, 2.0f);
+        int clampedRange = Mth.clamp(audioRange, 4, 128);
+        updateState(new CinemaPlaybackState(
+                this.state.rawInput(),
+                this.state.title(),
+                this.state.streamUrl(),
+                this.state.audioSlaveUrl(),
+                this.state.httpReferer(),
+                this.state.httpUserAgent(),
+                this.state.playing(),
+                this.state.pausedPositionMs(),
+                this.state.anchorServerTimeMs(),
+                this.state.durationMs(),
+                loop,
+                this.state.resolving(),
+                this.state.errorMessage(),
+                this.state.screenWidth(),
+                this.state.screenHeight(),
+                this.state.keepAspectRatio(),
+                clampedVol,
+                clampedRange,
+                this.state.revision() + 1L
+        ));
+    }
+
+    public void onClientReportedDuration(long reportedDurationMs) {
+        if (reportedDurationMs <= 0L || reportedDurationMs > 86_400_000L * 7L) {
+            return;
+        }
+        if (this.state.durationMs() <= 0L && !this.state.streamUrl().isBlank()) {
+            updateState(new CinemaPlaybackState(
+                    this.state.rawInput(),
+                    this.state.title(),
+                    this.state.streamUrl(),
+                    this.state.audioSlaveUrl(),
+                    this.state.httpReferer(),
+                    this.state.httpUserAgent(),
+                    this.state.playing(),
+                    this.state.pausedPositionMs(),
+                    this.state.anchorServerTimeMs(),
+                    reportedDurationMs,
+                    this.state.loop(),
+                    this.state.resolving(),
+                    this.state.errorMessage(),
+                    this.state.screenWidth(),
+                    this.state.screenHeight(),
+                    this.state.keepAspectRatio(),
+                    this.state.volume(),
+                    this.state.audioRange(),
+                    this.state.revision() + 1L
+            ));
+        }
+    }
+
+    /**
+     * Client-side state application from network packet or chunk NBT load.
+     */
+    public void applyClientState(CinemaPlaybackState incoming) {
+        if (incoming.revision() >= this.state.revision() || this.state.revision() == 0L) {
+            this.state = incoming;
+        }
+    }
+
+    private void updateState(CinemaPlaybackState next) {
+        this.state = next;
+        this.setChanged();
+        if (this.level instanceof ServerLevel serverLevel) {
+            serverLevel.sendBlockUpdated(this.worldPosition, getBlockState(), getBlockState(), Block.UPDATE_ALL);
+            broadcastToTracking(serverLevel);
+        }
+    }
+
+    public void broadcastToTracking(ServerLevel serverLevel) {
+        PacketDistributor.sendToPlayersTrackingChunk(
+                serverLevel,
+                new ChunkPos(this.worldPosition),
+                new ModNetwork.CinemaStateSyncPayload(this.worldPosition, this.state, System.currentTimeMillis())
+        );
+    }
+
+    @Override
+    protected void saveAdditional(CompoundTag tag, HolderLookup.Provider registries) {
+        super.saveAdditional(tag, registries);
+        tag.put("CinemaState", this.state.toNbt());
+    }
+
+    @Override
+    protected void loadAdditional(CompoundTag tag, HolderLookup.Provider registries) {
+        super.loadAdditional(tag, registries);
+        if (tag.contains("CinemaState")) {
+            CinemaPlaybackState loaded = CinemaPlaybackState.fromNbt(tag.getCompound("CinemaState"));
+            this.state = loaded;
+            if (!loaded.rawInput().isBlank() && !loaded.streamUrl().isBlank()) {
+                this.restoredNeedsReResolve = true;
+            }
+        }
+    }
+
+    @Override
+    public CompoundTag getUpdateTag(HolderLookup.Provider registries) {
+        CompoundTag tag = super.getUpdateTag(registries);
+        tag.put("CinemaState", this.state.toNbt());
+        tag.putLong("ServerNowMs", System.currentTimeMillis());
+        return tag;
+    }
+
+    @Override
+    public void handleUpdateTag(CompoundTag tag, HolderLookup.Provider lookupProvider) {
+        super.handleUpdateTag(tag, lookupProvider);
+        if (tag.contains("ServerNowMs")) {
+            com.neocinema.sync.ClientClockSync.recordOneWayServerTimestamp(tag.getLong("ServerNowMs"));
+        }
+    }
+
+    @Nullable
+    @Override
+    public Packet<ClientGamePacketListener> getUpdatePacket() {
+        return ClientboundBlockEntityDataPacket.create(this);
+    }
+}

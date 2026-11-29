@@ -1,0 +1,8 @@
+{
+  "parent": "minecraft:block/orientable",
+  "textures": {
+    "top": "neocinema:block/cinema_screen_side",
+    "front": "neocinema:block/cinema_screen_front",
+    "side": "neocinema:block/cinema_screen_side"
+  }
+}

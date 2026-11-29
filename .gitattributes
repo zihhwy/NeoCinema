@@ -1,0 +1,15 @@
+# Auto detect text files and perform LF normalization
+* text=auto
+
+# Shell scripts must keep LF
+gradlew text eol=lf
+*.sh text eol=lf
+
+# Windows batch scripts keep CRLF
+gradlew.bat text eol=crlf
+*.bat text eol=crlf
+
+# Binary files
+*.jar binary
+*.png binary
+*.ogg binary
