@@ -23,17 +23,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Native WATERMeDIA 3.0 (FFmpeg + OpenAL + GLEngine) playback backend.
- * Optimized for smooth HTTP DASH streaming (Bilibili, YouTube, etc.) without seek-buffer stutter loops:
- * - Caps stream selection at 1080p (MediaQuality.HIGHER) & 1920x1080 downscale to avoid 4K AV1 software decode lag
- * - Respects mp.buffering() with a 5-second post-buffer stabilization window
- * - Runs all player control & sync calls asynchronously off Minecraft's client render/tick thread
- * - Uses hysteresis deadband (±500ms lock at 1.0x, ±200ms return-to-1.0x) to keep OpenAL audio clock glitch-free
+ * Supports:
+ * - Bilibili Live, YouTube Live, Twitch, HLS (.m3u8) & RTMP live broadcasts
+ * - Synchronized multi-player playback speed (0.25x .. 3.0x) with relative ±3% PLL drift nudging
+ * - Smooth buffering-aware VOD playback without seek stutter loops
  */
 public final class WaterMedia3Backend {
     private static final Logger LOGGER = LogUtils.getLogger();
     private static volatile Thread renderThread;
 
-    // Sync tuning constants for smooth online DASH streaming
     private static final long STABILIZE_AFTER_BUFFER_MS = 5000L;
     private static final long HARD_SEEK_COOLDOWN_MS = 6500L;
     private static final long HARD_SEEK_DRIFT_MS = 3000L;
@@ -68,11 +66,13 @@ public final class WaterMedia3Backend {
         private volatile boolean opening = false;
         private volatile boolean playbackError = false;
         private volatile boolean reportedDuration = false;
+        private volatile boolean reportedLive = false;
         private final AtomicBoolean disposed = new AtomicBoolean(false);
         private final AtomicBoolean syncTaskInFlight = new AtomicBoolean(false);
 
         private volatile long lastBufferOrSeekWallMs = 0L;
-        private volatile float currentSpeed = 1.0f;
+        private volatile float currentAppliedSpeed = 1.0f;
+        private volatile float lastRequestedBaseSpeed = 1.0f;
         private volatile int lastVolume = -1;
         private volatile boolean lastRepeat = false;
         private int tickThrottle = 0;
@@ -82,12 +82,14 @@ public final class WaterMedia3Backend {
             this.executor = executor;
         }
 
-        public void openAsync(String effectiveUrl, CinemaPlaybackState initialState, long ignoredInitialMs) {
+        public void openAsync(String effectiveUrl, CinemaPlaybackState initialState) {
             closeCurrentAsync();
             this.opening = true;
             this.playbackError = false;
             this.reportedDuration = false;
-            this.currentSpeed = 1.0f;
+            this.reportedLive = initialState.live();
+            this.currentAppliedSpeed = 1.0f;
+            this.lastRequestedBaseSpeed = initialState.effectiveSpeed();
             this.lastVolume = -1;
             this.lastRepeat = initialState.loop();
             this.lastBufferOrSeekWallMs = System.currentTimeMillis();
@@ -126,26 +128,31 @@ public final class WaterMedia3Backend {
                         return;
                     }
 
-                    // Prefer 1080p max quality & cap decode buffer at 1920x1080 to avoid 4K/AV1 decode lag on Bilibili/YouTube
                     try {
                         mp.quality(MediaQuality.HIGHER);
                         mp.scale(1920, 1080);
                     } catch (Exception ignored) {
                     }
 
-                    mp.repeat(initialState.loop());
+                    boolean isLiveStream = initialState.live() || mp.live();
+                    if (!isLiveStream) {
+                        mp.repeat(initialState.loop());
+                    }
 
-                    // Recompute fresh target timestamp AFTER MRL resolution finished!
-                    long freshTargetMs = initialState.computePositionMs(ClientClockSync.estimatedServerTimeMs());
                     if (initialState.playing()) {
                         mp.start();
                     } else {
                         mp.startPaused();
                     }
 
-                    // Only seek on initial start if the stream has already been playing for > 4 seconds (late joiner / mid-video).
-                    // When everyone starts a fresh video together, skipping an immediate HTTP Range re-seek prevents a 2s startup stall!
-                    if (freshTargetMs > 4000L && mp.canSeek() && !mp.live()) {
+                    float baseSpeed = isLiveStream ? 1.0f : initialState.effectiveSpeed();
+                    if (!isLiveStream && Math.abs(baseSpeed - 1.0f) > 0.01f && mp.canSpeed()) {
+                        mp.speed(baseSpeed);
+                        this.currentAppliedSpeed = baseSpeed;
+                    }
+
+                    long freshTargetMs = initialState.computePositionMs(ClientClockSync.estimatedServerTimeMs());
+                    if (!isLiveStream && freshTargetMs > 4000L && mp.canSeek()) {
                         mp.seek(freshTargetMs);
                     }
 
@@ -173,12 +180,12 @@ public final class WaterMedia3Backend {
                 return;
             }
 
-            // Throttle sync checks to once every 10 ticks (0.5s) and run off-thread so client FPS stays 100% smooth
             tickThrottle++;
             int clampedVol = Mth.clamp(targetVolumePercent, 0, 100);
             boolean volChanged = Math.abs(clampedVol - lastVolume) >= 2 || (clampedVol == 0 && lastVolume != 0);
+            boolean speedChanged = Math.abs(state.effectiveSpeed() - lastRequestedBaseSpeed) > 0.005f;
 
-            if (tickThrottle < 10 && !volChanged && state.playing() == mp.playing()) {
+            if (tickThrottle < 10 && !volChanged && !speedChanged && state.playing() == mp.playing()) {
                 return;
             }
             tickThrottle = 0;
@@ -207,33 +214,66 @@ public final class WaterMedia3Backend {
                 mp.volume(clampedVol);
             }
 
-            if (state.loop() != lastRepeat) {
+            boolean isLive = state.live() || mp.live();
+            if (mp.live() && !state.live() && !reportedLive) {
+                reportedLive = true;
+                PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.reportLive(pos));
+            }
+
+            if (!isLive && state.loop() != lastRepeat) {
                 lastRepeat = state.loop();
                 mp.repeat(state.loop());
             }
 
+            // Apply explicit user speed changes immediately without waiting for post-buffer cooldown
+            float baseSpeed = isLive ? 1.0f : state.effectiveSpeed();
+            if (Math.abs(baseSpeed - lastRequestedBaseSpeed) > 0.005f) {
+                lastRequestedBaseSpeed = baseSpeed;
+                if (!isLive && mp.canSpeed()) {
+                    applySpeed(mp, baseSpeed);
+                } else {
+                    applySpeed(mp, 1.0f);
+                }
+            }
+
             long nowWall = System.currentTimeMillis();
 
-            // CRITICAL: Never disturb FFmpeg while it is opening, waiting, or buffering network packets!
             if (mp.waiting() || mp.loading() || mp.buffering()) {
                 lastBufferOrSeekWallMs = nowWall;
                 return;
             }
 
-            long dur = mp.duration();
-            if (!reportedDuration && dur > 0L && dur != MediaPlayer.NO_DURATION && state.durationMs() <= 0L && !mp.live()) {
-                reportedDuration = true;
-                PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.reportDuration(pos, dur));
+            if (!isLive) {
+                long dur = mp.duration();
+                if (!reportedDuration && dur > 0L && dur != MediaPlayer.NO_DURATION && state.durationMs() <= 0L) {
+                    reportedDuration = true;
+                    PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.reportDuration(pos, dur));
+                }
             }
 
+            // Live Stream Playback Control (no timeline seeking, lock 1.0x real-time)
+            if (isLive) {
+                if (!state.playing()) {
+                    if (mp.playing()) {
+                        mp.pause(true);
+                    }
+                } else if (mp.paused() || mp.stopped()) {
+                    mp.pause(false);
+                    mp.resume();
+                }
+                return;
+            }
+
+            // VOD Playback & Synchronized Speed Control
             long targetMs = state.computePositionMs(ClientClockSync.estimatedServerTimeMs());
+            long dur = mp.duration();
 
             if (!state.playing()) {
                 if (mp.playing()) {
-                    applySpeed(mp, 1.0f);
+                    applySpeed(mp, baseSpeed);
                     mp.pause(true);
                 }
-                if (mp.canSeek() && !mp.live()
+                if (mp.canSeek()
                         && nowWall - lastBufferOrSeekWallMs > 2000L
                         && Math.abs(mp.time() - targetMs) > 600L) {
                     lastBufferOrSeekWallMs = nowWall;
@@ -242,7 +282,6 @@ public final class WaterMedia3Backend {
                 return;
             }
 
-            // State is playing
             if (mp.paused() || mp.ended() || mp.stopped()) {
                 if (state.loop() && mp.ended()) {
                     lastBufferOrSeekWallMs = nowWall;
@@ -256,8 +295,10 @@ public final class WaterMedia3Backend {
                 return;
             }
 
-            // Let stream play completely untouched at 1.0x during the 5s post-buffer stabilization window!
-            if (mp.live() || !mp.canSeek() || nowWall - lastBufferOrSeekWallMs < STABILIZE_AFTER_BUFFER_MS) {
+            if (!mp.canSeek() || nowWall - lastBufferOrSeekWallMs < STABILIZE_AFTER_BUFFER_MS) {
+                if (mp.canSpeed()) {
+                    applySpeed(mp, baseSpeed);
+                }
                 return;
             }
 
@@ -266,26 +307,32 @@ public final class WaterMedia3Backend {
                 return;
             }
 
-            long driftMs = actualMs - targetMs; // >0 client ahead, <0 client behind
+            long driftMs = actualMs - targetMs;
             long absDrift = Math.abs(driftMs);
+            // Scale drift thresholds slightly at higher speeds (e.g. at 2x speed, 1 real second = 2 media seconds)
+            long effectiveSoftEnter = Math.round(SOFT_NUDGE_ENTER_MS * Math.max(1.0f, baseSpeed));
+            long effectiveSoftExit = Math.round(SOFT_NUDGE_EXIT_MS * Math.max(1.0f, baseSpeed));
+            long effectiveHardDrift = Math.round(HARD_SEEK_DRIFT_MS * Math.max(1.0f, baseSpeed));
 
-            if (absDrift > HARD_SEEK_DRIFT_MS) {
+            if (absDrift > effectiveHardDrift) {
                 if (nowWall - lastBufferOrSeekWallMs >= HARD_SEEK_COOLDOWN_MS) {
                     lastBufferOrSeekWallMs = nowWall;
-                    applySpeed(mp, 1.0f);
+                    if (mp.canSpeed()) {
+                        applySpeed(mp, baseSpeed);
+                    }
                     mp.seek(targetMs);
                 }
-            } else if (absDrift > SOFT_NUDGE_ENTER_MS && mp.canSpeed()) {
-                // Very gentle ±3% rate adjustment (imperceptible pitch/audio shift, zero stutter)
-                applySpeed(mp, driftMs < 0 ? 1.03f : 0.97f);
-            } else if (absDrift <= SOFT_NUDGE_EXIT_MS) {
-                applySpeed(mp, 1.0f);
+            } else if (absDrift > effectiveSoftEnter && mp.canSpeed()) {
+                float nudged = Mth.clamp(baseSpeed * (driftMs < 0 ? 1.03f : 0.97f), 0.25f, 3.0f);
+                applySpeed(mp, nudged);
+            } else if (absDrift <= effectiveSoftExit && mp.canSpeed()) {
+                applySpeed(mp, baseSpeed);
             }
         }
 
         private void applySpeed(MediaPlayer mp, float desired) {
-            if (Math.abs(currentSpeed - desired) > 0.005f) {
-                currentSpeed = desired;
+            if (Math.abs(currentAppliedSpeed - desired) > 0.005f) {
+                currentAppliedSpeed = desired;
                 mp.speed(desired);
             }
         }

@@ -218,9 +218,12 @@ public final class ModNetwork {
         TOGGLE_PLAY_PAUSE,
         STOP,
         SEEK,
+        SET_SPEED,
+        RESYNC_LIVE,
         UPDATE_SCREEN,
         UPDATE_AUDIO_LOOP,
         REPORT_DURATION,
+        REPORT_LIVE,
         REQUEST_LOCAL_FILES
     }
 
@@ -257,6 +260,14 @@ public final class ModNetwork {
             return new CinemaControlActionPayload(pos, ActionType.SEEK, "", targetMs, 0, 0, 0f, false);
         }
 
+        public static CinemaControlActionPayload setSpeed(BlockPos pos, float speed) {
+            return new CinemaControlActionPayload(pos, ActionType.SET_SPEED, "", 0L, 0, 0, speed, false);
+        }
+
+        public static CinemaControlActionPayload resyncLive(BlockPos pos) {
+            return new CinemaControlActionPayload(pos, ActionType.RESYNC_LIVE, "", 0L, 0, 0, 0f, false);
+        }
+
         public static CinemaControlActionPayload updateScreen(BlockPos pos, int width, int height, boolean keepAspect) {
             return new CinemaControlActionPayload(pos, ActionType.UPDATE_SCREEN, "", 0L, width, height, 0f, keepAspect);
         }
@@ -267,6 +278,10 @@ public final class ModNetwork {
 
         public static CinemaControlActionPayload reportDuration(BlockPos pos, long durationMs) {
             return new CinemaControlActionPayload(pos, ActionType.REPORT_DURATION, "", durationMs, 0, 0, 0f, false);
+        }
+
+        public static CinemaControlActionPayload reportLive(BlockPos pos) {
+            return new CinemaControlActionPayload(pos, ActionType.REPORT_LIVE, "", 0L, 0, 0, 0f, false);
         }
 
         public static CinemaControlActionPayload requestLocalFiles(BlockPos pos) {
@@ -317,9 +332,13 @@ public final class ModNetwork {
                     return;
                 }
 
-                // Duration reporting is allowed from any viewer when duration is still unknown
+                // Duration & live-mode metadata reporting is allowed from any viewer
                 if (payload.action == ActionType.REPORT_DURATION) {
                     screen.onClientReportedDuration(payload.longArg);
+                    return;
+                }
+                if (payload.action == ActionType.REPORT_LIVE) {
+                    screen.onClientReportedLive();
                     return;
                 }
 
@@ -337,6 +356,8 @@ public final class ModNetwork {
                     case TOGGLE_PLAY_PAUSE -> screen.togglePlayPause();
                     case STOP -> screen.stop();
                     case SEEK -> screen.seek(payload.longArg);
+                    case SET_SPEED -> screen.updatePlaybackSpeed(payload.floatArg);
+                    case RESYNC_LIVE -> screen.resyncLiveStream();
                     case UPDATE_SCREEN -> screen.updateScreenGeometry(payload.intArg1, payload.intArg2, payload.boolArg);
                     case UPDATE_AUDIO_LOOP -> screen.updateAudioAndLoop(payload.floatArg, payload.intArg1, payload.boolArg);
                     case REQUEST_LOCAL_FILES -> PacketDistributor.sendToPlayer(

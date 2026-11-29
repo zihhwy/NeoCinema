@@ -93,11 +93,42 @@ public final class CinemaCommand {
                                             int seconds = IntegerArgumentType.getInteger(ctx, "seconds");
                                             CinemaScreenBlockEntity screen = getScreen(ctx.getSource(), pos);
                                             if (screen == null) return 0;
+                                            if (screen.getSnapshot().live()) {
+                                                ctx.getSource().sendFailure(Component.literal("§c[NeoCinema] 实时直播流不支持跳转进度！"));
+                                                return 0;
+                                            }
                                             screen.seek(seconds * 1000L);
                                             ctx.getSource().sendSuccess(() -> Component.literal(
                                                     "§a[NeoCinema] 全服进度已同步跳转至 " + formatTime(seconds * 1000L)), true);
                                             return 1;
                                         }))))
+                .then(Commands.literal("speed")
+                        .then(Commands.argument("pos", BlockPosArgument.blockPos())
+                                .then(Commands.argument("rate", FloatArgumentType.floatArg(0.25f, 3.0f))
+                                        .executes(ctx -> {
+                                            BlockPos pos = BlockPosArgument.getLoadedBlockPos(ctx, "pos");
+                                            float rate = FloatArgumentType.getFloat(ctx, "rate");
+                                            CinemaScreenBlockEntity screen = getScreen(ctx.getSource(), pos);
+                                            if (screen == null) return 0;
+                                            if (screen.getSnapshot().live()) {
+                                                ctx.getSource().sendFailure(Component.literal("§c[NeoCinema] 实时直播流固定为 1.0x 原速！"));
+                                                return 0;
+                                            }
+                                            screen.updatePlaybackSpeed(rate);
+                                            ctx.getSource().sendSuccess(() -> Component.literal(
+                                                    "§a[NeoCinema] 全服播放倍速已同步切换为 §b" + rate + "x"), true);
+                                            return 1;
+                                        }))))
+                .then(Commands.literal("resync")
+                        .then(Commands.argument("pos", BlockPosArgument.blockPos())
+                                .executes(ctx -> {
+                                    BlockPos pos = BlockPosArgument.getLoadedBlockPos(ctx, "pos");
+                                    CinemaScreenBlockEntity screen = getScreen(ctx.getSource(), pos);
+                                    if (screen == null) return 0;
+                                    screen.resyncLiveStream();
+                                    ctx.getSource().sendSuccess(() -> Component.literal("§a[NeoCinema] 已重新同步/刷新幕布流媒体"), true);
+                                    return 1;
+                                })))
                 .then(Commands.literal("size")
                         .then(Commands.argument("pos", BlockPosArgument.blockPos())
                                 .then(Commands.argument("width", IntegerArgumentType.integer(1, 64))
@@ -135,10 +166,14 @@ public final class CinemaCommand {
                                     if (screen == null) return 0;
                                     CinemaPlaybackState st = screen.getSnapshot();
                                     long cur = st.computePositionMs(System.currentTimeMillis());
+                                    String progressStr = st.live()
+                                            ? "§c🔴 实时直播 (LIVE)"
+                                            : ("§f" + formatTime(cur) + " / " + (st.durationMs() > 0 ? formatTime(st.durationMs()) : "未知")
+                                                    + " §7(倍速 " + st.effectiveSpeed() + "x)");
                                     String msg = "§b[NeoCinema] 幕布状态 (" + pos.toShortString() + "):\n"
                                             + " §7标题: §f" + (st.title().isBlank() ? "空闲" : st.title()) + "\n"
                                             + " §7状态: " + (st.resolving() ? "§e解析中" : (st.playing() ? "§a播放中" : "§6已暂停/停止")) + "\n"
-                                            + " §7同步进度: §f" + formatTime(cur) + " / " + (st.durationMs() > 0 ? formatTime(st.durationMs()) : "未知/直播") + "\n"
+                                            + " §7同步进度: " + progressStr + "\n"
                                             + " §7幕布尺寸: §f" + st.screenWidth() + "x" + st.screenHeight()
                                             + " (音量 " + Math.round(st.volume() * 100) + "%, 范围 " + st.audioRange() + "格)";
                                     ctx.getSource().sendSuccess(() -> Component.literal(msg), false);

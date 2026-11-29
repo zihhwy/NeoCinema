@@ -26,9 +26,9 @@ import java.util.concurrent.TimeUnit;
 /**
  * Resolves user media inputs into client-playable streams:
  * 1) Server local files ("local:movie.mp4" or bare filename inside cinema_videos/)
- * 2) Direct HTTP/HTTPS/RTSP/RTMP media streams (.mp4, .m3u8, .mkv, .webm, etc.)
- * 3) External video platforms (Bilibili, YouTube, Twitch, etc.) via server-side yt-dlp JSON extraction,
- *    including DASH dual-stream (video + audio slave) and Referer/User-Agent headers.
+ * 2) Live broadcast rooms (Bilibili Live live.bilibili.com, YouTube Live, Twitch, Kick, RTMP/RTSP)
+ * 3) Direct HTTP/HTTPS media streams (.mp4, .m3u8, .mkv, .webm, etc.)
+ * 4) External VOD video platforms (Bilibili BV, YouTube watch, etc.)
  */
 public final class MediaSourceResolver {
     private static final Logger LOGGER = LogUtils.getLogger();
@@ -53,19 +53,22 @@ public final class MediaSourceResolver {
             String httpReferer,
             String httpUserAgent,
             long durationMs,
+            boolean live,
             String errorMessage
     ) {
         public static ResolvedMedia ok(String title, String videoUrl, String audioSlaveUrl,
-                                       String httpReferer, String httpUserAgent, long durationMs) {
+                                       String httpReferer, String httpUserAgent, long durationMs, boolean live) {
             return new ResolvedMedia(true, title, videoUrl,
                     audioSlaveUrl == null ? "" : audioSlaveUrl,
                     httpReferer == null ? "" : httpReferer,
                     httpUserAgent == null ? "" : httpUserAgent,
-                    Math.max(0L, durationMs), "");
+                    live ? 0L : Math.max(0L, durationMs),
+                    live,
+                    "");
         }
 
         public static ResolvedMedia fail(String errorMessage) {
-            return new ResolvedMedia(false, "", "", "", "", "", 0L, errorMessage);
+            return new ResolvedMedia(false, "", "", "", "", "", 0L, false, errorMessage);
         }
     }
 
@@ -84,7 +87,7 @@ public final class MediaSourceResolver {
             return CompletableFuture.completedFuture(resolveLocalFile(input));
         }
 
-        // 2. Validate & sanitize URL (strip noisy tracking query params from Bilibili / YouTube URLs)
+        // 2. Validate & sanitize URL
         final String cleanInput = sanitizePlatformUrl(input);
         URI uri;
         try {
@@ -96,7 +99,7 @@ public final class MediaSourceResolver {
         String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
         if (scheme.equals("rtmp") || scheme.equals("rtmps") || scheme.equals("rtsp") || scheme.equals("mms")) {
             return CompletableFuture.completedFuture(
-                    ResolvedMedia.ok(extractUrlDisplayName(uri, cleanInput), cleanInput, "", "", "", 0L)
+                    ResolvedMedia.ok("[直播] " + extractUrlDisplayName(uri, cleanInput), cleanInput, "", "", "", 0L, true)
             );
         }
 
@@ -104,14 +107,61 @@ public final class MediaSourceResolver {
             return CompletableFuture.completedFuture(ResolvedMedia.fail("不支持的协议: " + scheme));
         }
 
-        // 3. Direct HTTP/HTTPS stream check
-        if (isDirectMediaUrl(uri) || !NeoCinemaConfig.COMMON.enableYtDlp.get()) {
-            String title = extractUrlDisplayName(uri, cleanInput);
-            return CompletableFuture.completedFuture(ResolvedMedia.ok(title, cleanInput, "", "", "", 0L));
+        // 3. Explicit Live Room URL check (Bilibili Live, YouTube /live/, Twitch channel, Kick channel)
+        // Forward room URL directly to clients so each client's WATERMeDIA 3.0 extracts an IP-matched live token!
+        if (isExplicitLivePlatformUrl(uri)) {
+            String liveLabel = buildLiveDisplayTitle(uri, cleanInput);
+            return CompletableFuture.completedFuture(
+                    ResolvedMedia.ok(liveLabel, cleanInput, "", "", "", 0L, true)
+            );
         }
 
-        // 4. Platform URL -> resolve asynchronously via yt-dlp on server
+        // 4. Direct HTTP/HTTPS stream check
+        if (isDirectMediaUrl(uri) || !NeoCinemaConfig.COMMON.enableYtDlp.get()) {
+            String title = extractUrlDisplayName(uri, cleanInput);
+            return CompletableFuture.completedFuture(ResolvedMedia.ok(title, cleanInput, "", "", "", 0L, false));
+        }
+
+        // 5. Platform URL -> resolve asynchronously via yt-dlp on server (with automatic WATERMeDIA fallback)
         return CompletableFuture.supplyAsync(() -> resolveWithYtDlp(cleanInput, uri), RESOLVER_EXECUTOR);
+    }
+
+    private static boolean isExplicitLivePlatformUrl(URI uri) {
+        String host = uri.getHost();
+        if (host == null) return false;
+        String h = host.toLowerCase(Locale.ROOT);
+        String path = uri.getPath() == null ? "" : uri.getPath().toLowerCase(Locale.ROOT);
+
+        // Bilibili Live: https://live.bilibili.com/123456
+        if (h.equals("live.bilibili.com")) {
+            return true;
+        }
+        // YouTube Live direct path: https://www.youtube.com/live/xxxxx or /@channel/live
+        if ((h.contains("youtube.com") || h.equals("youtu.be"))
+                && (path.startsWith("/live/") || path.endsWith("/live"))) {
+            return true;
+        }
+        // Twitch / Kick live channel URLs (excluding /videos/ VODs)
+        if ((h.endsWith("twitch.tv") || h.endsWith("kick.com"))
+                && !path.contains("/videos/") && !path.contains("/clip/")) {
+            return path.length() > 1;
+        }
+        return false;
+    }
+
+    private static String buildLiveDisplayTitle(URI uri, String fallbackUrl) {
+        String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
+        String path = uri.getPath() == null ? "" : uri.getPath();
+        if (host.equals("live.bilibili.com")) {
+            String room = path.replaceAll("^/+|/+$", "");
+            int slash = room.indexOf('/');
+            if (slash > 0) room = room.substring(0, slash);
+            return "[B站直播] 房间 " + (room.isEmpty() ? fallbackUrl : room);
+        }
+        if (host.contains("youtube.com") || host.equals("youtu.be")) {
+            return "[YouTube 直播] " + extractUrlDisplayName(uri, fallbackUrl);
+        }
+        return "[直播] " + extractUrlDisplayName(uri, fallbackUrl);
     }
 
     private static ResolvedMedia resolveLocalFile(String relativePath) {
@@ -130,7 +180,7 @@ public final class MediaSourceResolver {
             return ResolvedMedia.fail("无法生成本地视频流地址: " + relativePath);
         }
         String fileName = safeFile.getFileName().toString();
-        return ResolvedMedia.ok("[本地] " + fileName, streamUrl, "", "", "", 0L);
+        return ResolvedMedia.ok("[本地] " + fileName, streamUrl, "", "", "", 0L, false);
     }
 
     private static String sanitizePlatformUrl(String rawUrl) {
@@ -139,8 +189,15 @@ public final class MediaSourceResolver {
             String host = u.getHost();
             if (host == null) return rawUrl;
             String lowerHost = host.toLowerCase(Locale.ROOT);
+            if (lowerHost.equals("live.bilibili.com")) {
+                // Strip tracking query string on Bilibili live rooms: https://live.bilibili.com/12345
+                String basePath = u.getRawPath();
+                if (basePath != null && basePath.endsWith("/") && basePath.length() > 1) {
+                    basePath = basePath.substring(0, basePath.length() - 1);
+                }
+                return u.getScheme() + "://" + u.getAuthority() + (basePath == null ? "" : basePath);
+            }
             if (lowerHost.contains("bilibili.com") && u.getRawQuery() != null) {
-                // Keep only essential pagination parameter (?p=N), strip tracking clutter (trackid, spm_id_from, vd_source, etc.)
                 StringBuilder cleanQuery = new StringBuilder();
                 for (String param : u.getRawQuery().split("&")) {
                     if (param.startsWith("p=")) {
@@ -247,7 +304,8 @@ public final class MediaSourceResolver {
             boolean finished = process.waitFor(timeoutSec, TimeUnit.SECONDS);
             if (!finished) {
                 process.destroyForcibly();
-                return ResolvedMedia.fail("外链解析超时 (" + timeoutSec + "s)，请检查服务端网络或视频链接");
+                // Fallback to client WATERMeDIA resolution rather than hard-failing
+                return ResolvedMedia.ok(extractUrlDisplayName(uri, url), url, "", "", "", 0L, false);
             }
 
             int exitCode = process.exitValue();
@@ -255,13 +313,20 @@ public final class MediaSourceResolver {
             String stderr = stderrFuture.get(3, TimeUnit.SECONDS).trim();
 
             if (exitCode != 0 || stdout.isEmpty()) {
-                LOGGER.warn("[NeoCinema] yt-dlp failed (exit={}): {}", exitCode, stderr);
-                String shortErr = stderr.isEmpty() ? ("exit code " + exitCode) : firstLine(stderr);
-                return ResolvedMedia.fail("外链解析失败: " + shortErr);
+                LOGGER.warn("[NeoCinema] yt-dlp returned exit={}; falling back to client WATERMeDIA resolution for {}", exitCode, url);
+                return ResolvedMedia.ok(extractUrlDisplayName(uri, url), url, "", "", "", 0L, false);
             }
 
             JsonObject root = JsonParser.parseString(stdout).getAsJsonObject();
             String title = getJsonString(root, "title", extractUrlDisplayName(uri, url));
+            boolean isLive = root.has("is_live") && !root.get("is_live").isJsonNull() && root.get("is_live").getAsBoolean();
+
+            // For live broadcasts (e.g. YouTube watch?v=... live stream), forward original page URL to clients so each
+            // client gets its own IP-bound HLS manifest via WATERMeDIA 3.0!
+            if (isLive) {
+                return ResolvedMedia.ok("[直播] " + title, url, "", "", "", 0L, true);
+            }
+
             long durationMs = 0L;
             if (root.has("duration") && !root.get("duration").isJsonNull()) {
                 try {
@@ -281,7 +346,6 @@ public final class MediaSourceResolver {
                 userAgent = getJsonString(headers, "User-Agent", "");
             }
 
-            // Check requested_formats first (used when video + audio are separate DASH streams, e.g. Bilibili / YouTube 1080p)
             if (root.has("requested_formats") && root.get("requested_formats").isJsonArray()) {
                 JsonArray reqFormats = root.getAsJsonArray("requested_formats");
                 for (JsonElement elem : reqFormats) {
@@ -310,7 +374,7 @@ public final class MediaSourceResolver {
             }
 
             if (videoUrl.isEmpty()) {
-                return ResolvedMedia.fail("解析结果中未找到可播放的视频流直链");
+                return ResolvedMedia.ok(title, url, "", "", "", durationMs, false);
             }
 
             if (referer.isEmpty() && uri.getHost() != null && uri.getHost().toLowerCase(Locale.ROOT).contains("bilibili")) {
@@ -319,13 +383,11 @@ public final class MediaSourceResolver {
 
             LOGGER.info("[NeoCinema] Resolved '{}' (duration={}ms, separateAudio={})",
                     title, durationMs, !audioUrl.isEmpty());
-            return ResolvedMedia.ok(title, videoUrl, audioUrl, referer, userAgent, durationMs);
+            return ResolvedMedia.ok(title, videoUrl, audioUrl, referer, userAgent, durationMs, false);
         } catch (IOException e) {
-            // Server does not have yt-dlp installed: pass original URL through so clients with WATERMeDIA 3.0
-            // can resolve web platforms directly using WATERMeDIA's built-in extractors!
-            LOGGER.info("[NeoCinema] Server yt-dlp not found ('{}'); forwarding raw URL to clients for client-side WATERMeDIA resolution: {}",
+            LOGGER.info("[NeoCinema] Server yt-dlp not found ('{}'); forwarding raw URL to clients for WATERMeDIA resolution: {}",
                     ytDlpExec, url);
-            return ResolvedMedia.ok(extractUrlDisplayName(uri, url), url, "", "", "", 0L);
+            return ResolvedMedia.ok(extractUrlDisplayName(uri, url), url, "", "", "", 0L, false);
         } catch (Exception e) {
             LOGGER.error("[NeoCinema] Unexpected error resolving external URL {}", url, e);
             return ResolvedMedia.fail("解析外链出错: " + e.getMessage());
@@ -344,11 +406,5 @@ public final class MediaSourceResolver {
             }
         }
         return defaultVal;
-    }
-
-    private static String firstLine(String text) {
-        int nl = text.indexOf('\n');
-        String line = nl >= 0 ? text.substring(0, nl).trim() : text.trim();
-        return line.length() > 120 ? line.substring(0, 120) + "..." : line;
     }
 }

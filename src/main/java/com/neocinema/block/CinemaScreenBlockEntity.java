@@ -28,7 +28,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Authoritative server-side playback state holder for a 3D cinema screen.
- * Maintains anchorServerTimeMs + pausedPositionMs so all players compute the exact same playback millisecond.
+ * Supports synchronized VOD playback speed (0.25x..3.0x) and live broadcast mode (Bilibili Live, YouTube Live, HLS/RTMP).
  */
 public class CinemaScreenBlockEntity extends BlockEntity {
     private CinemaPlaybackState state = CinemaPlaybackState.empty();
@@ -55,7 +55,6 @@ public class CinemaScreenBlockEntity extends BlockEntity {
             be.syncPartBlocks();
         }
 
-        // If world reloaded with a local file (whose HMAC secret regenerated on server restart), refresh its stream URL seamlessly
         if (be.restoredNeedsReResolve) {
             be.restoredNeedsReResolve = false;
             if (!be.state.rawInput().isBlank()) {
@@ -68,10 +67,11 @@ public class CinemaScreenBlockEntity extends BlockEntity {
 
         if (be.state.playing()) {
             long now = System.currentTimeMillis();
-            // Auto-stop at end of video when duration is known and loop is disabled
-            if (!be.state.loop() && be.state.durationMs() > 0L) {
-                long elapsed = now - be.state.anchorServerTimeMs();
-                long currentPos = be.state.pausedPositionMs() + elapsed;
+            // Auto-stop at end of VOD video when duration is known and loop is disabled (never auto-stop live streams!)
+            if (!be.state.live() && !be.state.loop() && be.state.durationMs() > 0L) {
+                long wallElapsed = Math.max(0L, now - be.state.anchorServerTimeMs());
+                long mediaElapsed = Math.round(wallElapsed * (double) be.state.effectiveSpeed());
+                long currentPos = be.state.pausedPositionMs() + mediaElapsed;
                 if (currentPos >= be.state.durationMs() + 500L) {
                     be.updateState(new CinemaPlaybackState(
                             be.state.rawInput(),
@@ -84,6 +84,8 @@ public class CinemaScreenBlockEntity extends BlockEntity {
                             0L,
                             now,
                             be.state.durationMs(),
+                            be.state.playbackSpeed(),
+                            false,
                             false,
                             false,
                             "",
@@ -98,7 +100,6 @@ public class CinemaScreenBlockEntity extends BlockEntity {
                 }
             }
 
-            // Periodic heartbeat every 100 ticks (5s) to keep all viewers tightly synchronized
             be.syncHeartbeatTicks++;
             if (be.syncHeartbeatTicks >= 100) {
                 be.syncHeartbeatTicks = 0;
@@ -122,7 +123,6 @@ public class CinemaScreenBlockEntity extends BlockEntity {
         long taskId = this.resolveTaskCounter.incrementAndGet();
         long now = System.currentTimeMillis();
 
-        // Immediately broadcast "resolving" status so all players see feedback on screen
         updateState(new CinemaPlaybackState(
                 trimmed,
                 "正在解析媒体源...",
@@ -134,6 +134,8 @@ public class CinemaScreenBlockEntity extends BlockEntity {
                 0L,
                 now,
                 0L,
+                1.0f,
+                false,
                 this.state.loop(),
                 true,
                 "",
@@ -168,6 +170,8 @@ public class CinemaScreenBlockEntity extends BlockEntity {
                             0L,
                             finishNow,
                             0L,
+                            1.0f,
+                            false,
                             this.state.loop(),
                             false,
                             errMsg,
@@ -181,7 +185,6 @@ public class CinemaScreenBlockEntity extends BlockEntity {
                     return;
                 }
 
-                // Start playing from 00:00 synchronously across all clients (small 250ms lead-in helps smooth simultaneous start)
                 updateState(new CinemaPlaybackState(
                         trimmed,
                         result.title(),
@@ -193,6 +196,8 @@ public class CinemaScreenBlockEntity extends BlockEntity {
                         0L,
                         finishNow,
                         result.durationMs(),
+                        1.0f,
+                        result.live(),
                         this.state.loop(),
                         false,
                         "",
@@ -226,9 +231,11 @@ public class CinemaScreenBlockEntity extends BlockEntity {
                         result.httpReferer(),
                         result.httpUserAgent(),
                         resumePlaying,
-                        resumePosMs,
+                        result.live() ? 0L : resumePosMs,
                         now,
                         result.durationMs() > 0 ? result.durationMs() : this.state.durationMs(),
+                        result.live() ? 1.0f : this.state.effectiveSpeed(),
+                        result.live(),
                         this.state.loop(),
                         false,
                         "",
@@ -258,6 +265,8 @@ public class CinemaScreenBlockEntity extends BlockEntity {
                 exactPos,
                 now,
                 this.state.durationMs(),
+                this.state.effectiveSpeed(),
+                this.state.live(),
                 this.state.loop(),
                 false,
                 this.state.errorMessage(),
@@ -279,8 +288,8 @@ public class CinemaScreenBlockEntity extends BlockEntity {
             return;
         }
         long now = System.currentTimeMillis();
-        long startFrom = this.state.pausedPositionMs();
-        if (this.state.durationMs() > 0L && startFrom >= this.state.durationMs() - 500L) {
+        long startFrom = this.state.live() ? 0L : this.state.pausedPositionMs();
+        if (!this.state.live() && this.state.durationMs() > 0L && startFrom >= this.state.durationMs() - 500L) {
             startFrom = 0L;
         }
         updateState(new CinemaPlaybackState(
@@ -294,6 +303,8 @@ public class CinemaScreenBlockEntity extends BlockEntity {
                 startFrom,
                 now,
                 this.state.durationMs(),
+                this.state.effectiveSpeed(),
+                this.state.live(),
                 this.state.loop(),
                 false,
                 "",
@@ -328,6 +339,8 @@ public class CinemaScreenBlockEntity extends BlockEntity {
                 0L,
                 now,
                 0L,
+                1.0f,
+                false,
                 this.state.loop(),
                 false,
                 "",
@@ -341,7 +354,7 @@ public class CinemaScreenBlockEntity extends BlockEntity {
     }
 
     public void seek(long targetMs) {
-        if (this.state.streamUrl().isBlank()) return;
+        if (this.state.streamUrl().isBlank() || this.state.live()) return;
         long clamped = Math.max(0L, targetMs);
         if (this.state.durationMs() > 0L) {
             clamped = Math.min(clamped, this.state.durationMs());
@@ -358,6 +371,8 @@ public class CinemaScreenBlockEntity extends BlockEntity {
                 clamped,
                 now,
                 this.state.durationMs(),
+                this.state.effectiveSpeed(),
+                false,
                 this.state.loop(),
                 this.state.resolving(),
                 this.state.errorMessage(),
@@ -368,6 +383,50 @@ public class CinemaScreenBlockEntity extends BlockEntity {
                 this.state.audioRange(),
                 this.state.revision() + 1L
         ));
+    }
+
+    /**
+     * Synchronously changes VOD playback speed across all viewers while re-anchoring exact current media position!
+     */
+    public void updatePlaybackSpeed(float newSpeed) {
+        if (this.state.live()) {
+            return;
+        }
+        float clampedSpeed = Mth.clamp(Math.round(newSpeed * 100.0f) / 100.0f, 0.25f, 3.0f);
+        long now = System.currentTimeMillis();
+        long exactCurrentPos = this.state.computePositionMs(now);
+        updateState(new CinemaPlaybackState(
+                this.state.rawInput(),
+                this.state.title(),
+                this.state.streamUrl(),
+                this.state.audioSlaveUrl(),
+                this.state.httpReferer(),
+                this.state.httpUserAgent(),
+                this.state.playing(),
+                exactCurrentPos,
+                now,
+                this.state.durationMs(),
+                clampedSpeed,
+                false,
+                this.state.loop(),
+                this.state.resolving(),
+                this.state.errorMessage(),
+                this.state.screenWidth(),
+                this.state.screenHeight(),
+                this.state.keepAspectRatio(),
+                this.state.volume(),
+                this.state.audioRange(),
+                this.state.revision() + 1L
+        ));
+    }
+
+    /**
+     * Reloads/resyncs live stream across all viewers to catch up to the latest live broadcast edge.
+     */
+    public void resyncLiveStream() {
+        if (!this.state.rawInput().isBlank()) {
+            loadAndPlay(this.state.rawInput());
+        }
     }
 
     public void updateScreenGeometry(int width, int height, boolean keepAspect) {
@@ -388,6 +447,8 @@ public class CinemaScreenBlockEntity extends BlockEntity {
                 this.state.pausedPositionMs(),
                 this.state.anchorServerTimeMs(),
                 this.state.durationMs(),
+                this.state.effectiveSpeed(),
+                this.state.live(),
                 this.state.loop(),
                 this.state.resolving(),
                 this.state.errorMessage(),
@@ -401,6 +462,96 @@ public class CinemaScreenBlockEntity extends BlockEntity {
         if (oldW != clampedW || oldH != clampedH) {
             clearPartBlocksInBounds(oldW, oldH);
             syncPartBlocks();
+        }
+    }
+
+    public void updateAudioAndLoop(float volume, int audioRange, boolean loop) {
+        float clampedVol = Mth.clamp(volume, 0.0f, 2.0f);
+        int clampedRange = Mth.clamp(audioRange, 4, 128);
+        updateState(new CinemaPlaybackState(
+                this.state.rawInput(),
+                this.state.title(),
+                this.state.streamUrl(),
+                this.state.audioSlaveUrl(),
+                this.state.httpReferer(),
+                this.state.httpUserAgent(),
+                this.state.playing(),
+                this.state.pausedPositionMs(),
+                this.state.anchorServerTimeMs(),
+                this.state.durationMs(),
+                this.state.effectiveSpeed(),
+                this.state.live(),
+                loop,
+                this.state.resolving(),
+                this.state.errorMessage(),
+                this.state.screenWidth(),
+                this.state.screenHeight(),
+                this.state.keepAspectRatio(),
+                clampedVol,
+                clampedRange,
+                this.state.revision() + 1L
+        ));
+    }
+
+    public void onClientReportedDuration(long reportedDurationMs) {
+        if (this.state.live() || reportedDurationMs <= 0L || reportedDurationMs > 86_400_000L * 7L) {
+            return;
+        }
+        if (this.state.durationMs() <= 0L && !this.state.streamUrl().isBlank()) {
+            updateState(new CinemaPlaybackState(
+                    this.state.rawInput(),
+                    this.state.title(),
+                    this.state.streamUrl(),
+                    this.state.audioSlaveUrl(),
+                    this.state.httpReferer(),
+                    this.state.httpUserAgent(),
+                    this.state.playing(),
+                    this.state.pausedPositionMs(),
+                    this.state.anchorServerTimeMs(),
+                    reportedDurationMs,
+                    this.state.effectiveSpeed(),
+                    false,
+                    this.state.loop(),
+                    this.state.resolving(),
+                    this.state.errorMessage(),
+                    this.state.screenWidth(),
+                    this.state.screenHeight(),
+                    this.state.keepAspectRatio(),
+                    this.state.volume(),
+                    this.state.audioRange(),
+                    this.state.revision() + 1L
+            ));
+        }
+    }
+
+    public void onClientReportedLive() {
+        if (!this.state.live() && !this.state.streamUrl().isBlank()) {
+            String updatedTitle = this.state.title().startsWith("[直播]")
+                    ? this.state.title()
+                    : ("[直播] " + this.state.title());
+            updateState(new CinemaPlaybackState(
+                    this.state.rawInput(),
+                    updatedTitle,
+                    this.state.streamUrl(),
+                    this.state.audioSlaveUrl(),
+                    this.state.httpReferer(),
+                    this.state.httpUserAgent(),
+                    this.state.playing(),
+                    0L,
+                    System.currentTimeMillis(),
+                    0L,
+                    1.0f,
+                    true,
+                    false,
+                    this.state.resolving(),
+                    this.state.errorMessage(),
+                    this.state.screenWidth(),
+                    this.state.screenHeight(),
+                    this.state.keepAspectRatio(),
+                    this.state.volume(),
+                    this.state.audioRange(),
+                    this.state.revision() + 1L
+            ));
         }
     }
 
@@ -476,64 +627,6 @@ public class CinemaScreenBlockEntity extends BlockEntity {
         }
     }
 
-    public void updateAudioAndLoop(float volume, int audioRange, boolean loop) {
-        float clampedVol = Mth.clamp(volume, 0.0f, 2.0f);
-        int clampedRange = Mth.clamp(audioRange, 4, 128);
-        updateState(new CinemaPlaybackState(
-                this.state.rawInput(),
-                this.state.title(),
-                this.state.streamUrl(),
-                this.state.audioSlaveUrl(),
-                this.state.httpReferer(),
-                this.state.httpUserAgent(),
-                this.state.playing(),
-                this.state.pausedPositionMs(),
-                this.state.anchorServerTimeMs(),
-                this.state.durationMs(),
-                loop,
-                this.state.resolving(),
-                this.state.errorMessage(),
-                this.state.screenWidth(),
-                this.state.screenHeight(),
-                this.state.keepAspectRatio(),
-                clampedVol,
-                clampedRange,
-                this.state.revision() + 1L
-        ));
-    }
-
-    public void onClientReportedDuration(long reportedDurationMs) {
-        if (reportedDurationMs <= 0L || reportedDurationMs > 86_400_000L * 7L) {
-            return;
-        }
-        if (this.state.durationMs() <= 0L && !this.state.streamUrl().isBlank()) {
-            updateState(new CinemaPlaybackState(
-                    this.state.rawInput(),
-                    this.state.title(),
-                    this.state.streamUrl(),
-                    this.state.audioSlaveUrl(),
-                    this.state.httpReferer(),
-                    this.state.httpUserAgent(),
-                    this.state.playing(),
-                    this.state.pausedPositionMs(),
-                    this.state.anchorServerTimeMs(),
-                    reportedDurationMs,
-                    this.state.loop(),
-                    this.state.resolving(),
-                    this.state.errorMessage(),
-                    this.state.screenWidth(),
-                    this.state.screenHeight(),
-                    this.state.keepAspectRatio(),
-                    this.state.volume(),
-                    this.state.audioRange(),
-                    this.state.revision() + 1L
-            ));
-        }
-    }
-
-    /**
-     * Client-side state application from network packet or chunk NBT load.
-     */
     public void applyClientState(CinemaPlaybackState incoming) {
         if (incoming.revision() >= this.state.revision() || this.state.revision() == 0L) {
             this.state = incoming;

@@ -4,9 +4,10 @@ import io.netty.buffer.ByteBuf;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.codec.StreamCodec;
+import net.minecraft.util.Mth;
 
 /**
- * Immutable snapshot of a CinemaScreenBlockEntity's synchronized media timeline and screen configuration.
+ * Immutable snapshot of a CinemaScreenBlockEntity's synchronized media timeline, playback speed, live mode, and screen geometry.
  */
 public record CinemaPlaybackState(
         String rawInput,
@@ -19,6 +20,8 @@ public record CinemaPlaybackState(
         long pausedPositionMs,
         long anchorServerTimeMs,
         long durationMs,
+        float playbackSpeed,
+        boolean live,
         boolean loop,
         boolean resolving,
         String errorMessage,
@@ -37,20 +40,32 @@ public record CinemaPlaybackState(
     public static CinemaPlaybackState empty() {
         return new CinemaPlaybackState(
                 "", "", "", "", "", "",
-                false, 0L, 0L, 0L, false, false, "",
+                false, 0L, 0L, 0L, 1.0f, false, false, false, "",
                 5, 3, true, 1.0f, 32, 0L
         );
     }
 
+    public float effectiveSpeed() {
+        if (live) {
+            return 1.0f;
+        }
+        return playbackSpeed > 0.1f ? Mth.clamp(playbackSpeed, 0.25f, 3.0f) : 1.0f;
+    }
+
     /**
-     * Computes exact target playback position in milliseconds at the given server wall-clock timestamp.
+     * Computes exact target playback position in milliseconds at the given server wall-clock timestamp,
+     * factoring in synchronized playbackSpeed.
      */
     public long computePositionMs(long serverNowMs) {
+        if (live) {
+            return 0L;
+        }
         if (!playing) {
             return Math.max(0L, pausedPositionMs);
         }
-        long elapsed = Math.max(0L, serverNowMs - anchorServerTimeMs);
-        long pos = Math.max(0L, pausedPositionMs) + elapsed;
+        long wallElapsed = Math.max(0L, serverNowMs - anchorServerTimeMs);
+        long mediaElapsed = Math.round(wallElapsed * (double) effectiveSpeed());
+        long pos = Math.max(0L, pausedPositionMs) + mediaElapsed;
         if (durationMs > 0L) {
             if (loop) {
                 pos = pos % durationMs;
@@ -77,6 +92,8 @@ public record CinemaPlaybackState(
         tag.putLong("PausedPositionMs", pausedPositionMs);
         tag.putLong("AnchorServerTimeMs", anchorServerTimeMs);
         tag.putLong("DurationMs", durationMs);
+        tag.putFloat("PlaybackSpeed", effectiveSpeed());
+        tag.putBoolean("Live", live);
         tag.putBoolean("Loop", loop);
         tag.putBoolean("Resolving", resolving);
         tag.putString("ErrorMessage", errorMessage == null ? "" : errorMessage);
@@ -101,6 +118,8 @@ public record CinemaPlaybackState(
                 tag.getLong("PausedPositionMs"),
                 tag.getLong("AnchorServerTimeMs"),
                 tag.getLong("DurationMs"),
+                tag.contains("PlaybackSpeed") ? Mth.clamp(tag.getFloat("PlaybackSpeed"), 0.25f, 3.0f) : 1.0f,
+                tag.getBoolean("Live"),
                 tag.getBoolean("Loop"),
                 tag.getBoolean("Resolving"),
                 tag.getString("ErrorMessage"),
@@ -125,6 +144,8 @@ public record CinemaPlaybackState(
         buf.writeLong(state.pausedPositionMs);
         buf.writeLong(state.anchorServerTimeMs);
         buf.writeLong(state.durationMs);
+        buf.writeFloat(state.effectiveSpeed());
+        buf.writeBoolean(state.live);
         buf.writeBoolean(state.loop);
         buf.writeBoolean(state.resolving);
         buf.writeUtf(state.errorMessage == null ? "" : state.errorMessage, 1024);
@@ -149,6 +170,8 @@ public record CinemaPlaybackState(
                 buf.readLong(),
                 buf.readLong(),
                 buf.readLong(),
+                buf.readFloat(),
+                buf.readBoolean(),
                 buf.readBoolean(),
                 buf.readBoolean(),
                 buf.readUtf(1024),

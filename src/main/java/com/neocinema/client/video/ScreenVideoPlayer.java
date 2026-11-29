@@ -80,6 +80,7 @@ public final class ScreenVideoPlayer {
 
     private String loadedEffectiveUrl = "";
     private String loadedAudioSlaveUrl = "";
+    private long loadedLiveAnchorMs = -1L;
     private volatile boolean vlcMediaOpened = false;
     private volatile boolean vlcPlaybackError = false;
     private volatile boolean vlcReportedDuration = false;
@@ -147,11 +148,13 @@ public final class ScreenVideoPlayer {
             if (wm3Instance == null) {
                 wm3Instance = new WaterMedia3Backend.Instance(pos, MEDIA_CONTROL_EXECUTOR);
             }
-            if (!effectiveUrl.equals(loadedEffectiveUrl)) {
+            boolean liveReloadRequested = state.live() && state.playing()
+                    && loadedLiveAnchorMs > 0L && loadedLiveAnchorMs != state.anchorServerTimeMs();
+            if (!effectiveUrl.equals(loadedEffectiveUrl) || liveReloadRequested) {
                 loadedEffectiveUrl = effectiveUrl;
                 loadedAudioSlaveUrl = state.audioSlaveUrl();
-                long initialTargetMs = state.computePositionMs(ClientClockSync.estimatedServerTimeMs());
-                wm3Instance.openAsync(effectiveUrl, state, initialTargetMs);
+                loadedLiveAnchorMs = state.anchorServerTimeMs();
+                wm3Instance.openAsync(effectiveUrl, state);
                 return;
             }
             wm3Instance.tickSyncAndAudio(state, Math.min(100, spatialVolPercent));
@@ -243,13 +246,16 @@ public final class ScreenVideoPlayer {
         }
 
         long driftMs = actualMs - targetMs;
-        int softThreshold = NeoCinemaConfig.CLIENT.softSyncDriftMs.get();
-        int hardThreshold = NeoCinemaConfig.CLIENT.hardSeekDriftMs.get();
+        float baseSpeed = state.effectiveSpeed();
+        int softThreshold = Math.round(NeoCinemaConfig.CLIENT.softSyncDriftMs.get() * Math.max(1.0f, baseSpeed));
+        int hardThreshold = Math.round(NeoCinemaConfig.CLIENT.hardSeekDriftMs.get() * Math.max(1.0f, baseSpeed));
 
-        if (Math.abs(driftMs) > hardThreshold) {
+        if (state.live()) {
+            setVlcPlaybackRateIfNeeded(1.0f);
+        } else if (Math.abs(driftMs) > hardThreshold) {
             if (nowWall - lastHardSeekWallMs >= 2500L) {
                 lastHardSeekWallMs = nowWall;
-                setVlcPlaybackRateIfNeeded(1.0f);
+                setVlcPlaybackRateIfNeeded(baseSpeed);
                 MEDIA_CONTROL_EXECUTOR.execute(() -> {
                     if (!disposed && vlcPlayer != null && vlcPlayer.status().isSeekable()) {
                         vlcPlayer.controls().setTime(targetMs);
@@ -257,11 +263,11 @@ public final class ScreenVideoPlayer {
                 });
             }
         } else if (driftMs < -softThreshold) {
-            setVlcPlaybackRateIfNeeded(1.05f);
+            setVlcPlaybackRateIfNeeded(Mth.clamp(baseSpeed * 1.04f, 0.25f, 3.0f));
         } else if (driftMs > softThreshold) {
-            setVlcPlaybackRateIfNeeded(0.95f);
+            setVlcPlaybackRateIfNeeded(Mth.clamp(baseSpeed * 0.96f, 0.25f, 3.0f));
         } else {
-            setVlcPlaybackRateIfNeeded(1.0f);
+            setVlcPlaybackRateIfNeeded(baseSpeed);
         }
     }
 
