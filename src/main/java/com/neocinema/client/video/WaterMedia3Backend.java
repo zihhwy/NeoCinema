@@ -14,6 +14,7 @@ import net.minecraft.util.Mth;
 import net.neoforged.neoforge.network.PacketDistributor;
 import org.lwjgl.openal.AL;
 import org.lwjgl.openal.AL10;
+import org.lwjgl.openal.AL11;
 import org.lwjgl.openal.EXTEfx;
 import org.slf4j.Logger;
 import org.watermedia.WaterMedia;
@@ -149,7 +150,11 @@ public final class WaterMedia3Backend {
         private final AtomicBoolean disposed = new AtomicBoolean(false);
         private final AtomicBoolean syncTaskInFlight = new AtomicBoolean(false);
         private final AtomicBoolean spatialTaskInFlight = new AtomicBoolean(false);
-        private final Map<Integer, Integer> lowPassFilters = new ConcurrentHashMap<>();
+        private final Map<Integer, Integer> sourceDirectFilters = new ConcurrentHashMap<>();
+        private volatile int reverbEffectId = 0;
+        private volatile int reverbSlotId = 0;
+        private volatile float appliedReverbDecay = -1.0f;
+        private volatile float appliedReverbGain = -1.0f;
 
         private volatile long lastBufferOrSeekWallMs = 0L;
         private volatile float currentAppliedSpeed = 1.0f;
@@ -365,26 +370,25 @@ public final class WaterMedia3Backend {
                     sink.mix(targetMix);
                 }
 
-                final float targetGain = em.finalGain();
-                final float targetHf = em.lowPassGainHf();
+                final SoundOcclusionHelper.EmitterState emitterSnap = em;
                 SFXEngine.SpatialAudio sa = new SFXEngine.SpatialAudio(
                         em.x(),
                         em.y(),
                         em.z(),
                         1.0f,
                         256.0f,
-                        0.0f, // rolloff = 0 keeps 100% OpenAL 3D head-oriented stereo panning while we apply exact wall+distance gain!
+                        0.0f,
                         false,
                         new SFXEngine.SpatialAudio.Environment() {
                             @Override
                             public void process(int alSourceId, SFXEngine.SpatialAudio spatial) {
-                                AL10.alSourcef(alSourceId, AL10.AL_GAIN, targetGain);
-                                applyWallLowPassFilter(alSourceId, targetHf);
+                                AL10.alSourcef(alSourceId, AL10.AL_GAIN, emitterSnap.finalGain());
+                                applySpeakerDspChain(alSourceId, emitterSnap);
                             }
 
                             @Override
                             public void reset(int alSourceId) {
-                                detachWallLowPassFilter(alSourceId);
+                                detachSpeakerDspChain(alSourceId);
                             }
                         }
                 );
@@ -392,46 +396,90 @@ public final class WaterMedia3Backend {
             }
         }
 
-        private void applyWallLowPassFilter(int alSourceId, float gainHf) {
+        private void applySpeakerDspChain(int alSourceId, SoundOcclusionHelper.EmitterState em) {
             try {
-                if (AL.getCapabilities() == null || !AL.getCapabilities().ALC_EXT_EFX) {
+                if (AL.getCapabilities() == null || !AL.getCapabilities().ALC_EXT_EFX || alSourceId <= 0) {
                     return;
                 }
-                if (gainHf >= 0.97f) {
-                    Integer existing = lowPassFilters.get(alSourceId);
-                    if (existing != null) {
+
+                // 1. Direct Crossover / Wall-Occlusion Filter (LFE Low-Pass, Main High-Pass, Center Vocal Band-Pass)
+                if (em.filterMode() == SoundOcclusionHelper.FilterMode.NONE) {
+                    if (sourceDirectFilters.containsKey(alSourceId)) {
                         AL10.alSourcei(alSourceId, EXTEfx.AL_DIRECT_FILTER, EXTEfx.AL_FILTER_NULL);
                     }
-                    return;
+                } else {
+                    int filterId = sourceDirectFilters.computeIfAbsent(alSourceId, src -> EXTEfx.alGenFilters());
+                    switch (em.filterMode()) {
+                        case SUBWOOFER_LFE, WALL_LOWPASS -> {
+                            EXTEfx.alFilteri(filterId, EXTEfx.AL_FILTER_TYPE, EXTEfx.AL_FILTER_LOWPASS);
+                            EXTEfx.alFilterf(filterId, EXTEfx.AL_LOWPASS_GAIN, 1.0f);
+                            EXTEfx.alFilterf(filterId, EXTEfx.AL_LOWPASS_GAINHF, Mth.clamp(em.filterParamHf(), 0.008f, 1.0f));
+                        }
+                        case MAIN_HIGHPASS -> {
+                            EXTEfx.alFilteri(filterId, EXTEfx.AL_FILTER_TYPE, EXTEfx.AL_FILTER_HIGHPASS);
+                            EXTEfx.alFilterf(filterId, EXTEfx.AL_HIGHPASS_GAIN, 1.0f);
+                            EXTEfx.alFilterf(filterId, EXTEfx.AL_HIGHPASS_GAINLF, Mth.clamp(em.filterParamLf(), 0.05f, 1.0f));
+                        }
+                        case CENTER_VOCAL -> {
+                            EXTEfx.alFilteri(filterId, EXTEfx.AL_FILTER_TYPE, EXTEfx.AL_FILTER_BANDPASS);
+                            EXTEfx.alFilterf(filterId, EXTEfx.AL_BANDPASS_GAIN, 1.0f);
+                            EXTEfx.alFilterf(filterId, EXTEfx.AL_BANDPASS_GAINLF, Mth.clamp(em.filterParamLf(), 0.10f, 1.0f));
+                            EXTEfx.alFilterf(filterId, EXTEfx.AL_BANDPASS_GAINHF, Mth.clamp(em.filterParamHf(), 0.20f, 1.0f));
+                        }
+                        default -> {
+                        }
+                    }
+                    AL10.alSourcei(alSourceId, EXTEfx.AL_DIRECT_FILTER, filterId);
                 }
-                Integer filterId = lowPassFilters.computeIfAbsent(alSourceId, src -> {
-                    int fid = EXTEfx.alGenFilters();
-                    EXTEfx.alFilteri(fid, EXTEfx.AL_FILTER_TYPE, EXTEfx.AL_FILTER_LOWPASS);
-                    return fid;
-                });
-                EXTEfx.alFilterf(filterId, EXTEfx.AL_LOWPASS_GAIN, 1.0f);
-                EXTEfx.alFilterf(filterId, EXTEfx.AL_LOWPASS_GAINHF, Mth.clamp(gainHf, 0.05f, 1.0f));
-                AL10.alSourcei(alSourceId, EXTEfx.AL_DIRECT_FILTER, filterId);
+
+                // 2. Cinema Hall / Live Arena Auxiliary Reverb Send
+                if (em.enableHallReverb()) {
+                    ensureReverbSlotConfigured(em.reverbDecaySec(), em.reverbSlotGain());
+                    if (reverbSlotId > 0) {
+                        AL11.alSource3i(alSourceId, EXTEfx.AL_AUXILIARY_SEND_FILTER, reverbSlotId, 0, EXTEfx.AL_FILTER_NULL);
+                    }
+                } else if (reverbSlotId > 0) {
+                    AL11.alSource3i(alSourceId, EXTEfx.AL_AUXILIARY_SEND_FILTER, EXTEfx.AL_EFFECTSLOT_NULL, 0, EXTEfx.AL_FILTER_NULL);
+                }
             } catch (Throwable ignored) {
             }
         }
 
-        private void detachWallLowPassFilter(int alSourceId) {
+        private void ensureReverbSlotConfigured(float decaySec, float slotGain) {
+            if (reverbEffectId == 0 || reverbSlotId == 0) {
+                reverbEffectId = EXTEfx.alGenEffects();
+                EXTEfx.alEffecti(reverbEffectId, EXTEfx.AL_EFFECT_TYPE, EXTEfx.AL_EFFECT_REVERB);
+                reverbSlotId = EXTEfx.alGenAuxiliaryEffectSlots();
+                appliedReverbDecay = -1.0f;
+            }
+            if (Math.abs(decaySec - appliedReverbDecay) > 0.05f || Math.abs(slotGain - appliedReverbGain) > 0.02f) {
+                appliedReverbDecay = decaySec;
+                appliedReverbGain = slotGain;
+                EXTEfx.alEffectf(reverbEffectId, EXTEfx.AL_REVERB_DECAY_TIME, Mth.clamp(decaySec, 0.2f, 8.0f));
+                EXTEfx.alEffectf(reverbEffectId, EXTEfx.AL_REVERB_DENSITY, 0.85f);
+                EXTEfx.alEffectf(reverbEffectId, EXTEfx.AL_REVERB_DIFFUSION, 0.90f);
+                EXTEfx.alEffectf(reverbEffectId, EXTEfx.AL_REVERB_GAIN, 0.32f);
+                EXTEfx.alEffectf(reverbEffectId, EXTEfx.AL_REVERB_GAINHF, 0.72f);
+                EXTEfx.alAuxiliaryEffectSlotf(reverbSlotId, EXTEfx.AL_EFFECTSLOT_GAIN, Mth.clamp(slotGain, 0.0f, 1.0f));
+                EXTEfx.alAuxiliaryEffectSloti(reverbSlotId, EXTEfx.AL_EFFECTSLOT_EFFECT, reverbEffectId);
+            }
+        }
+
+        private void detachSpeakerDspChain(int alSourceId) {
             try {
                 if (AL.getCapabilities() != null && AL.getCapabilities().ALC_EXT_EFX && alSourceId > 0) {
                     AL10.alSourcei(alSourceId, EXTEfx.AL_DIRECT_FILTER, EXTEfx.AL_FILTER_NULL);
+                    AL11.alSource3i(alSourceId, EXTEfx.AL_AUXILIARY_SEND_FILTER, EXTEfx.AL_EFFECTSLOT_NULL, 0, EXTEfx.AL_FILTER_NULL);
                 }
             } catch (Throwable ignored) {
             }
         }
 
         private void cleanupSourceFilter(int alSourceId) {
-            Integer fid = lowPassFilters.remove(alSourceId);
+            Integer fid = sourceDirectFilters.remove(alSourceId);
             if (fid != null) {
                 try {
-                    if (alSourceId > 0) {
-                        AL10.alSourcei(alSourceId, EXTEfx.AL_DIRECT_FILTER, EXTEfx.AL_FILTER_NULL);
-                    }
+                    detachSpeakerDspChain(alSourceId);
                     EXTEfx.alDeleteFilters(fid);
                 } catch (Throwable ignored) {
                 }
@@ -639,20 +687,35 @@ public final class WaterMedia3Backend {
             MediaPlayer old = this.player;
             this.player = null;
             this.opening = false;
-            if (old != null || !lowPassFilters.isEmpty()) {
+            if (old != null || !sourceDirectFilters.isEmpty() || reverbSlotId != 0 || reverbEffectId != 0) {
                 this.executor.execute(() -> {
-                    for (Integer fid : lowPassFilters.values()) {
-                        try {
-                            EXTEfx.alDeleteFilters(fid);
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                    lowPassFilters.clear();
                     if (old != null) {
                         try {
                             old.release();
                         } catch (Exception ignored) {
                         }
+                    }
+                    for (Integer fid : sourceDirectFilters.values()) {
+                        try {
+                            EXTEfx.alDeleteFilters(fid);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    sourceDirectFilters.clear();
+                    if (reverbSlotId != 0) {
+                        try {
+                            EXTEfx.alAuxiliaryEffectSloti(reverbSlotId, EXTEfx.AL_EFFECTSLOT_EFFECT, EXTEfx.AL_EFFECT_NULL);
+                            EXTEfx.alDeleteAuxiliaryEffectSlots(reverbSlotId);
+                        } catch (Throwable ignored) {
+                        }
+                        reverbSlotId = 0;
+                    }
+                    if (reverbEffectId != 0) {
+                        try {
+                            EXTEfx.alDeleteEffects(reverbEffectId);
+                        } catch (Throwable ignored) {
+                        }
+                        reverbEffectId = 0;
                     }
                 });
             }

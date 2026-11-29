@@ -2,8 +2,15 @@
   "itemGroup.neocinema": "NeoCinema 同步影院",
   "block.neocinema.cinema_screen": "放映幕布控制器",
   "block.neocinema.cinema_screen_part": "放映幕布面板",
-  "block.neocinema.cinema_speaker": "影院音响",
+  "block.neocinema.cinema_amplifier": "影院AV功放主机",
+  "block.neocinema.cinema_main_speaker": "落地主音箱",
+  "block.neocinema.cinema_subwoofer": "影院重低音炮",
+  "block.neocinema.cinema_speaker": "中置/环绕音箱",
   "item.neocinema.cinema_screen": "放映幕布控制器",
-  "item.neocinema.cinema_speaker": "影院音响",
+  "item.neocinema.cinema_amplifier": "影院AV功放主机",
+  "item.neocinema.cinema_main_speaker": "落地主音箱",
+  "item.neocinema.cinema_subwoofer": "影院重低音炮",
+  "item.neocinema.cinema_speaker": "中置/环绕音箱",
+  "item.neocinema.audio_tuner": "音频调音线钳",
   "item.neocinema.cinema_remote": "放映遥控器"
 }

@@ -2,8 +2,15 @@
   "itemGroup.neocinema": "NeoCinema",
   "block.neocinema.cinema_screen": "Cinema Screen Controller",
   "block.neocinema.cinema_screen_part": "Cinema Screen Panel",
-  "block.neocinema.cinema_speaker": "Cinema Surround Speaker",
+  "block.neocinema.cinema_amplifier": "Cinema AV Amplifier",
+  "block.neocinema.cinema_main_speaker": "Main Tower Speaker",
+  "block.neocinema.cinema_subwoofer": "Cinema LFE Subwoofer",
+  "block.neocinema.cinema_speaker": "Center / Surround Speaker",
   "item.neocinema.cinema_screen": "Cinema Screen Controller",
-  "item.neocinema.cinema_speaker": "Cinema Surround Speaker",
+  "item.neocinema.cinema_amplifier": "Cinema AV Amplifier",
+  "item.neocinema.cinema_main_speaker": "Main Tower Speaker",
+  "item.neocinema.cinema_subwoofer": "Cinema LFE Subwoofer",
+  "item.neocinema.cinema_speaker": "Center / Surround Speaker",
+  "item.neocinema.audio_tuner": "Audio Wiring & Tuning Pliers",
   "item.neocinema.cinema_remote": "Cinema Remote Control"
 }

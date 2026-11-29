@@ -8,6 +8,7 @@ import com.neocinema.sync.CinemaPlaybackState;
 import com.neocinema.sync.ClientClockSync;
 import com.neocinema.sync.SpeakerBinding;
 import com.neocinema.sync.SpeakerChannel;
+import com.neocinema.sync.SpeakerType;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
@@ -664,23 +665,27 @@ public class CinemaControlScreen extends Screen {
         g.drawCenteredString(this.font, Math.round(state.volume() * 100) + "%", x + 68, audioTextY, 0xFFFFFF);
         g.drawCenteredString(this.font, state.audioRange() + " 格", x + 214, audioTextY, 0xFFFFFF);
 
-        // Show live speaker array topology!
+        // Show live AV Amplifier & speaker array topology!
         List<SpeakerBinding> spList = state.speakers();
         String spSummary;
         if (spList.isEmpty()) {
-            spSummary = "§7当前未放置【影院音响】，默认由幕布中心发声（放置影院音响可构建左右立体声与墙体隔音）";
+            spSummary = "§7未接专业音响，默认幕布发声（可放置【AV功放主机】+【主音箱/重低音炮/环绕箱】组建影院声场）";
         } else {
-            int lefts = 0, rights = 0, mids = 0;
+            int mains = 0, subs = 0, centers = 0, surr = 0;
             for (SpeakerBinding sb : spList) {
-                if (sb.channel() == SpeakerChannel.LEFT) lefts++;
-                else if (sb.channel() == SpeakerChannel.RIGHT) rights++;
-                else mids++;
+                if (sb.type() == SpeakerType.SUBWOOFER || sb.channel() == SpeakerChannel.SUBWOOFER) subs++;
+                else if (sb.type() == SpeakerType.MAIN_TOWER) mains++;
+                else if (sb.channel() == SpeakerChannel.CENTER) centers++;
+                else surr++;
             }
-            spSummary = "§a● 已连接影院音响 " + spList.size() + " 台 §7— §b左声道×" + lefts
-                    + "  §d右声道×" + rights + "  §a环绕×" + mids + " §8(空手右键音响可改声道)";
+            String ampBadge = state.amplifier().active()
+                    ? ("§b[功放:" + state.amplifier().dspPreset().label() + "] ")
+                    : "§7[直连] ";
+            spSummary = ampBadge + "§a音响×" + spList.size() + " §7— §b主箱×" + mains
+                    + " §a中置×" + centers + " §d环绕×" + surr + " §c低音炮×" + subs;
         }
         g.drawString(this.font, this.font.plainSubstrByWidth(spSummary, 356), x, panelTop + 156, 0xFFFFFF, false);
-        g.drawString(this.font, "§8隔音提示: 实心墙体会自动削弱室外漏音；墙内夹 1 层羊毛即可在室外完全静音", x, panelTop + 172, 0x7E90A4, false);
+        g.drawString(this.font, "§8提示: 右键【AV功放主机】可调重低音与厅堂混响；墙内夹 1 层羊毛可在室外完全静音", x, panelTop + 172, 0x7E90A4, false);
     }
 
     private void renderBiliAccountTabContent(GuiGraphics g) {

@@ -105,7 +105,7 @@ public class CinemaRemoteItem extends Item {
                 SpeakerChannel ch = speakerBe.getChannel();
                 if (serverLevel.isLoaded(pairedScreenPos)
                         && serverLevel.getBlockEntity(pairedScreenPos) instanceof CinemaScreenBlockEntity screenBe) {
-                    ch = CinemaSpeakerBlock.inferChannelForPosition(screenBe, clickedPos);
+                    ch = CinemaSpeakerBlock.inferChannelForPosition(speakerBe.getSpeakerType(), screenBe, clickedPos);
                 }
                 speakerBe.bindToScreen(pairedScreenPos, ch);
                 level.playSound(null, clickedPos, SoundEvents.EXPERIENCE_ORB_PICKUP, SoundSource.BLOCKS, 0.7F, 1.35F);

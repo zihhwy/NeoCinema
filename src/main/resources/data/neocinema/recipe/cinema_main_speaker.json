@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "redstone",
+  "pattern": [
+    "WGW",
+    "WNW",
+    "WNW"
+  ],
+  "key": {
+    "W": { "tag": "minecraft:planks" },
+    "G": { "item": "minecraft:gold_ingot" },
+    "N": { "item": "minecraft:note_block" }
+  },
+  "result": {
+    "id": "neocinema:cinema_main_speaker",
+    "count": 2
+  }
+}

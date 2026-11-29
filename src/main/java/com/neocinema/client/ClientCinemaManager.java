@@ -4,6 +4,7 @@ import com.neocinema.NeoCinemaMod;
 import com.neocinema.block.CinemaScreenBlock;
 import com.neocinema.block.CinemaScreenBlockEntity;
 import com.neocinema.client.danmaku.ScreenDanmakuManager;
+import com.neocinema.client.gui.CinemaAmplifierScreen;
 import com.neocinema.client.gui.CinemaControlScreen;
 import com.neocinema.client.render.CinemaScreenRenderer;
 import com.neocinema.client.video.ClientBiliAuthManager;
@@ -87,7 +88,20 @@ public final class ClientCinemaManager implements ClientPacketHandler {
         if (mc.level != null && mc.level.getBlockEntity(pos) instanceof CinemaScreenBlockEntity screenBe) {
             screenBe.applyClientState(state);
         }
+        ScreenDanmakuManager.INSTANCE.tickScreen(pos, state);
         mc.setScreen(new CinemaControlScreen(pos, state, localFiles));
+    }
+
+    @Override
+    public void onOpenAmplifierGui(BlockPos ampPos, boolean hasScreen, BlockPos screenPos,
+                                   com.neocinema.sync.AmplifierProfile profile,
+                                   List<com.neocinema.sync.SpeakerBinding> speakers) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.screen instanceof CinemaAmplifierScreen ampGui && ampGui.getAmpPos().equals(ampPos)) {
+            ampGui.updateFromServer(hasScreen, screenPos, profile, speakers);
+        } else {
+            mc.setScreen(new CinemaAmplifierScreen(ampPos, hasScreen, screenPos, profile, speakers));
+        }
     }
 
     @Override

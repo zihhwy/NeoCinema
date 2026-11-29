@@ -1,12 +1,16 @@
 package com.neocinema.network;
 
 import com.neocinema.NeoCinemaMod;
+import com.neocinema.block.CinemaAmplifierBlockEntity;
 import com.neocinema.block.CinemaScreenBlockEntity;
 import com.neocinema.config.NeoCinemaConfig;
 import com.neocinema.server.LocalMediaHttpServer;
 import com.neocinema.server.ServerBiliCredentialManager;
+import com.neocinema.sync.AmplifierProfile;
 import com.neocinema.sync.CinemaPlaybackState;
 import com.neocinema.sync.ClientClockSync;
+import com.neocinema.sync.DspPreset;
+import com.neocinema.sync.SpeakerBinding;
 import io.netty.buffer.ByteBuf;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.FriendlyByteBuf;
@@ -51,6 +55,8 @@ public final class ModNetwork {
         registrar.playToServer(UpdateSharedBiliCredentialPayload.TYPE, UpdateSharedBiliCredentialPayload.STREAM_CODEC, UpdateSharedBiliCredentialPayload::handle);
         registrar.playToServer(SendDanmakuPayload.TYPE, SendDanmakuPayload.STREAM_CODEC, SendDanmakuPayload::handle);
         registrar.playToClient(BroadcastDanmakuPayload.TYPE, BroadcastDanmakuPayload.STREAM_CODEC, BroadcastDanmakuPayload::handle);
+        registrar.playToClient(OpenAmplifierGuiPayload.TYPE, OpenAmplifierGuiPayload.STREAM_CODEC, OpenAmplifierGuiPayload::handle);
+        registrar.playToServer(UpdateAmplifierActionPayload.TYPE, UpdateAmplifierActionPayload.STREAM_CODEC, UpdateAmplifierActionPayload::handle);
     }
 
     public static void broadcastScreenDanmaku(net.minecraft.server.level.ServerLevel level, BlockPos pos,
@@ -613,6 +619,132 @@ public final class ModNetwork {
                 ClientPacketHandler h = clientHandler;
                 if (h != null) {
                     h.onBroadcastDanmaku(payload.pos(), payload.senderName(), payload.content(), payload.rgbColor());
+                }
+            });
+        }
+    }
+
+    // 11. Server -> Client Open AV Amplifier Mixer GUI
+    public record OpenAmplifierGuiPayload(
+            BlockPos ampPos,
+            boolean hasScreen,
+            BlockPos screenPos,
+            AmplifierProfile profile,
+            List<SpeakerBinding> speakers
+    ) implements CustomPacketPayload {
+        public static final Type<OpenAmplifierGuiPayload> TYPE =
+                new Type<>(ResourceLocation.fromNamespaceAndPath(NeoCinemaMod.MOD_ID, "open_amp_gui"));
+        public static final StreamCodec<ByteBuf, OpenAmplifierGuiPayload> STREAM_CODEC = StreamCodec.of(
+                OpenAmplifierGuiPayload::encode,
+                OpenAmplifierGuiPayload::decode
+        );
+
+        private static void encode(ByteBuf raw, OpenAmplifierGuiPayload p) {
+            FriendlyByteBuf buf = new FriendlyByteBuf(raw);
+            buf.writeBlockPos(p.ampPos);
+            buf.writeBoolean(p.hasScreen);
+            buf.writeBlockPos(p.screenPos == null ? BlockPos.ZERO : p.screenPos);
+            p.profile.encode(buf);
+            List<SpeakerBinding> sp = p.speakers == null ? List.of() : p.speakers;
+            int n = Math.min(sp.size(), CinemaPlaybackState.MAX_SPEAKERS);
+            buf.writeVarInt(n);
+            for (int i = 0; i < n; i++) {
+                sp.get(i).encode(buf);
+            }
+        }
+
+        private static OpenAmplifierGuiPayload decode(ByteBuf raw) {
+            FriendlyByteBuf buf = new FriendlyByteBuf(raw);
+            BlockPos ampPos = buf.readBlockPos();
+            boolean hasScreen = buf.readBoolean();
+            BlockPos screenPos = buf.readBlockPos();
+            AmplifierProfile profile = AmplifierProfile.decode(buf);
+            int n = Math.min(buf.readVarInt(), CinemaPlaybackState.MAX_SPEAKERS);
+            List<SpeakerBinding> list = new ArrayList<>(n);
+            for (int i = 0; i < n; i++) {
+                list.add(SpeakerBinding.decode(buf));
+            }
+            return new OpenAmplifierGuiPayload(ampPos, hasScreen, screenPos, profile, list);
+        }
+
+        @Override
+        public Type<? extends CustomPacketPayload> type() {
+            return TYPE;
+        }
+
+        public static void handle(OpenAmplifierGuiPayload payload, IPayloadContext context) {
+            context.enqueueWork(() -> {
+                ClientPacketHandler h = clientHandler;
+                if (h != null) {
+                    h.onOpenAmplifierGui(payload.ampPos(), payload.hasScreen(), payload.screenPos(),
+                            payload.profile(), payload.speakers());
+                }
+            });
+        }
+    }
+
+    // 12. Client -> Server Update AV Amplifier DSP Parameters
+    public record UpdateAmplifierActionPayload(
+            BlockPos ampPos,
+            float masterGain,
+            float subwooferGain,
+            float centerVocalGain,
+            DspPreset dspPreset
+    ) implements CustomPacketPayload {
+        public static final Type<UpdateAmplifierActionPayload> TYPE =
+                new Type<>(ResourceLocation.fromNamespaceAndPath(NeoCinemaMod.MOD_ID, "update_amp"));
+        public static final StreamCodec<ByteBuf, UpdateAmplifierActionPayload> STREAM_CODEC = StreamCodec.of(
+                UpdateAmplifierActionPayload::encode,
+                UpdateAmplifierActionPayload::decode
+        );
+
+        private static void encode(ByteBuf raw, UpdateAmplifierActionPayload p) {
+            FriendlyByteBuf buf = new FriendlyByteBuf(raw);
+            buf.writeBlockPos(p.ampPos);
+            buf.writeFloat(p.masterGain);
+            buf.writeFloat(p.subwooferGain);
+            buf.writeFloat(p.centerVocalGain);
+            buf.writeEnum(p.dspPreset);
+        }
+
+        private static UpdateAmplifierActionPayload decode(ByteBuf raw) {
+            FriendlyByteBuf buf = new FriendlyByteBuf(raw);
+            return new UpdateAmplifierActionPayload(
+                    buf.readBlockPos(),
+                    buf.readFloat(),
+                    buf.readFloat(),
+                    buf.readFloat(),
+                    buf.readEnum(DspPreset.class)
+            );
+        }
+
+        @Override
+        public Type<? extends CustomPacketPayload> type() {
+            return TYPE;
+        }
+
+        public static void handle(UpdateAmplifierActionPayload payload, IPayloadContext context) {
+            context.enqueueWork(() -> {
+                if (!(context.player() instanceof ServerPlayer player)) {
+                    return;
+                }
+                if (!player.level().isLoaded(payload.ampPos) || player.distanceToSqr(payload.ampPos.getCenter()) > 128.0D * 128.0D) {
+                    return;
+                }
+                int reqPerm = NeoCinemaConfig.COMMON.controlPermissionLevel.get();
+                if (!player.hasPermissions(reqPerm)) {
+                    return;
+                }
+                if (player.level().getBlockEntity(payload.ampPos) instanceof CinemaAmplifierBlockEntity ampBe) {
+                    ampBe.updateParameters(payload.masterGain(), payload.subwooferGain(), payload.centerVocalGain(), payload.dspPreset());
+                    BlockPos scr = ampBe.getBoundScreenPos();
+                    PacketDistributor.sendToPlayer(player, new OpenAmplifierGuiPayload(
+                            payload.ampPos,
+                            scr != null,
+                            scr == null ? BlockPos.ZERO : scr,
+                            ampBe.buildProfile(),
+                            ampBe.getSpeakers()
+                    ));
                 }
             });
         }

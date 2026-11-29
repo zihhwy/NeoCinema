@@ -650,31 +650,55 @@ public class CinemaScreenBlockEntity extends BlockEntity {
     public void updateDisplayPreferences(String qualityTier, String danmakuMode) {
         String normQ = CinemaPlaybackState.normalizeQuality(qualityTier);
         String normDm = CinemaPlaybackState.normalizeDanmakuMode(danmakuMode);
-        updateStateRaw(this.state.withExtras(normQ, normDm, this.state.speakers(), this.state.revision() + 1L));
+        updateStateRaw(this.state.withExtras(normQ, normDm, this.state.amplifier(), this.state.speakers(), this.state.revision() + 1L));
     }
 
-    public void upsertSpeaker(BlockPos speakerPos, com.neocinema.sync.SpeakerChannel channel) {
+    public void updateAmplifierAndSpeakers(com.neocinema.sync.AmplifierProfile ampProfile,
+                                           java.util.List<com.neocinema.sync.SpeakerBinding> speakerList) {
+        updateStateRaw(this.state.withExtras(
+                this.state.qualityTier(),
+                this.state.danmakuMode(),
+                ampProfile == null ? com.neocinema.sync.AmplifierProfile.none() : ampProfile,
+                speakerList == null ? java.util.List.of() : speakerList,
+                this.state.revision() + 1L
+        ));
+    }
+
+    public void detachAmplifier(BlockPos ampPos) {
+        if (this.state.amplifier().active() && ampPos.equals(this.state.amplifier().amplifierPos())) {
+            updateStateRaw(this.state.withExtras(
+                    this.state.qualityTier(),
+                    this.state.danmakuMode(),
+                    com.neocinema.sync.AmplifierProfile.none(),
+                    java.util.List.of(),
+                    this.state.revision() + 1L
+            ));
+        }
+    }
+
+    public void upsertSpeaker(BlockPos speakerPos, com.neocinema.sync.SpeakerType type, com.neocinema.sync.SpeakerChannel channel) {
         if (speakerPos == null || channel == null) return;
+        com.neocinema.sync.SpeakerType safeType = type == null ? com.neocinema.sync.SpeakerType.SURROUND_WALL : type;
         java.util.List<com.neocinema.sync.SpeakerBinding> list = new java.util.ArrayList<>(this.state.speakers());
         boolean replaced = false;
         for (int i = 0; i < list.size(); i++) {
             if (list.get(i).pos().equals(speakerPos)) {
-                list.set(i, new com.neocinema.sync.SpeakerBinding(speakerPos.immutable(), channel));
+                list.set(i, new com.neocinema.sync.SpeakerBinding(speakerPos.immutable(), safeType, channel));
                 replaced = true;
                 break;
             }
         }
         if (!replaced && list.size() < CinemaPlaybackState.MAX_SPEAKERS) {
-            list.add(new com.neocinema.sync.SpeakerBinding(speakerPos.immutable(), channel));
+            list.add(new com.neocinema.sync.SpeakerBinding(speakerPos.immutable(), safeType, channel));
         }
-        updateStateRaw(this.state.withExtras(this.state.qualityTier(), this.state.danmakuMode(), list, this.state.revision() + 1L));
+        updateStateRaw(this.state.withExtras(this.state.qualityTier(), this.state.danmakuMode(), this.state.amplifier(), list, this.state.revision() + 1L));
     }
 
     public void removeSpeaker(BlockPos speakerPos) {
         if (speakerPos == null || this.state.speakers().isEmpty()) return;
         java.util.List<com.neocinema.sync.SpeakerBinding> list = new java.util.ArrayList<>(this.state.speakers());
         if (list.removeIf(sb -> sb.pos().equals(speakerPos))) {
-            updateStateRaw(this.state.withExtras(this.state.qualityTier(), this.state.danmakuMode(), list, this.state.revision() + 1L));
+            updateStateRaw(this.state.withExtras(this.state.qualityTier(), this.state.danmakuMode(), this.state.amplifier(), list, this.state.revision() + 1L));
         }
     }
 

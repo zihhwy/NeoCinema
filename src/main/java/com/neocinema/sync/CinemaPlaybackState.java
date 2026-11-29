@@ -14,7 +14,7 @@ import java.util.List;
 
 /**
  * Immutable snapshot of a CinemaScreenBlockEntity's synchronized media timeline, playback speed, live mode,
- * screen geometry, unified remote display settings (qualityTier & danmakuMode), and bound 3D speaker array.
+ * screen geometry, unified remote display settings, AV Amplifier DSP profile, and bound 3D speaker array.
  */
 public record CinemaPlaybackState(
         String rawInput,
@@ -39,6 +39,7 @@ public record CinemaPlaybackState(
         int audioRange,
         String qualityTier,
         String danmakuMode,
+        AmplifierProfile amplifier,
         List<SpeakerBinding> speakers,
         long revision
 ) {
@@ -52,10 +53,10 @@ public record CinemaPlaybackState(
     public CinemaPlaybackState {
         qualityTier = normalizeQuality(qualityTier);
         danmakuMode = normalizeDanmakuMode(danmakuMode);
+        amplifier = (amplifier == null) ? AmplifierProfile.none() : amplifier;
         speakers = (speakers == null || speakers.isEmpty()) ? List.of() : List.copyOf(speakers);
     }
 
-    // Backwards-compatible constructor preserving existing 21-arg call sites with current defaults
     public CinemaPlaybackState(
             String rawInput,
             String title,
@@ -82,29 +83,30 @@ public record CinemaPlaybackState(
         this(rawInput, title, streamUrl, audioSlaveUrl, httpReferer, httpUserAgent,
                 playing, pausedPositionMs, anchorServerTimeMs, durationMs, playbackSpeed,
                 live, loop, resolving, errorMessage, screenWidth, screenHeight, keepAspectRatio,
-                volume, audioRange, "1080P", "HALF", List.of(), revision);
+                volume, audioRange, "1080P", "HALF", AmplifierProfile.none(), List.of(), revision);
     }
 
     public static CinemaPlaybackState empty() {
         return new CinemaPlaybackState(
                 "", "", "", "", "", "",
                 false, 0L, 0L, 0L, 1.0f, false, false, false, "",
-                5, 3, true, 1.0f, 32, "1080P", "HALF", List.of(), 0L
+                5, 3, true, 1.0f, 32, "1080P", "HALF", AmplifierProfile.none(), List.of(), 0L
         );
     }
 
-    public CinemaPlaybackState withExtras(String newQualityTier, String newDanmakuMode, List<SpeakerBinding> newSpeakers, long newRevision) {
+    public CinemaPlaybackState withExtras(String newQualityTier, String newDanmakuMode,
+                                          AmplifierProfile newAmp, List<SpeakerBinding> newSpeakers, long newRevision) {
         return new CinemaPlaybackState(
                 rawInput, title, streamUrl, audioSlaveUrl, httpReferer, httpUserAgent,
                 playing, pausedPositionMs, anchorServerTimeMs, durationMs, playbackSpeed,
                 live, loop, resolving, errorMessage, screenWidth, screenHeight, keepAspectRatio,
-                volume, audioRange, newQualityTier, newDanmakuMode, newSpeakers, newRevision
+                volume, audioRange, newQualityTier, newDanmakuMode, newAmp, newSpeakers, newRevision
         );
     }
 
     public CinemaPlaybackState preserveExtrasFrom(CinemaPlaybackState prev) {
         if (prev == null) return this;
-        return withExtras(prev.qualityTier(), prev.danmakuMode(), prev.speakers(), this.revision);
+        return withExtras(prev.qualityTier(), prev.danmakuMode(), prev.amplifier(), prev.speakers(), this.revision);
     }
 
     public static String normalizeQuality(String q) {
@@ -150,6 +152,15 @@ public record CinemaPlaybackState(
         return streamUrl != null && !streamUrl.isBlank() && !resolving && (errorMessage == null || errorMessage.isBlank());
     }
 
+    public boolean hasSubwoofer() {
+        for (SpeakerBinding sb : speakers) {
+            if (sb.type() == SpeakerType.SUBWOOFER || sb.channel() == SpeakerChannel.SUBWOOFER) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public CompoundTag toNbt() {
         CompoundTag tag = new CompoundTag();
         tag.putString("RawInput", rawInput == null ? "" : rawInput);
@@ -174,6 +185,7 @@ public record CinemaPlaybackState(
         tag.putInt("AudioRange", audioRange);
         tag.putString("QualityTier", qualityTier);
         tag.putString("DanmakuMode", danmakuMode);
+        tag.put("Amplifier", amplifier.toNbt());
         if (!speakers.isEmpty()) {
             ListTag spList = new ListTag();
             for (SpeakerBinding sb : speakers) {
@@ -194,6 +206,9 @@ public record CinemaPlaybackState(
                 sp.add(SpeakerBinding.fromNbt(list.getCompound(i)));
             }
         }
+        AmplifierProfile amp = tag.contains("Amplifier", Tag.TAG_COMPOUND)
+                ? AmplifierProfile.fromNbt(tag.getCompound("Amplifier"))
+                : AmplifierProfile.none();
         return new CinemaPlaybackState(
                 tag.getString("RawInput"),
                 tag.getString("Title"),
@@ -217,6 +232,7 @@ public record CinemaPlaybackState(
                 tag.contains("AudioRange") ? Math.max(4, tag.getInt("AudioRange")) : 32,
                 tag.contains("QualityTier") ? tag.getString("QualityTier") : "1080P",
                 tag.contains("DanmakuMode") ? tag.getString("DanmakuMode") : "HALF",
+                amp,
                 sp,
                 tag.getLong("Revision")
         );
@@ -246,6 +262,7 @@ public record CinemaPlaybackState(
         buf.writeVarInt(state.audioRange);
         buf.writeUtf(state.qualityTier, 32);
         buf.writeUtf(state.danmakuMode, 32);
+        state.amplifier.encode(buf);
         int spCount = Math.min(state.speakers.size(), MAX_SPEAKERS);
         buf.writeVarInt(spCount);
         for (int i = 0; i < spCount; i++) {
@@ -278,6 +295,7 @@ public record CinemaPlaybackState(
         int audioRange = buf.readVarInt();
         String qualityTier = buf.readUtf(32);
         String danmakuMode = buf.readUtf(32);
+        AmplifierProfile amp = AmplifierProfile.decode(buf);
         int spCount = Math.min(buf.readVarInt(), MAX_SPEAKERS);
         List<SpeakerBinding> sp = new ArrayList<>(spCount);
         for (int i = 0; i < spCount; i++) {
@@ -288,7 +306,7 @@ public record CinemaPlaybackState(
                 rawInput, title, streamUrl, audioSlaveUrl, httpReferer, httpUserAgent,
                 playing, pausedPositionMs, anchorServerTimeMs, durationMs, playbackSpeed,
                 live, loop, resolving, errorMessage, screenWidth, screenHeight, keepAspectRatio,
-                volume, audioRange, qualityTier, danmakuMode, Collections.unmodifiableList(sp), revision
+                volume, audioRange, qualityTier, danmakuMode, amp, Collections.unmodifiableList(sp), revision
         );
     }
 }

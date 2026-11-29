@@ -3,6 +3,7 @@ package com.neocinema.block;
 import com.mojang.serialization.MapCodec;
 import com.neocinema.config.NeoCinemaConfig;
 import com.neocinema.sync.SpeakerChannel;
+import com.neocinema.sync.SpeakerType;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
@@ -37,24 +38,33 @@ import org.jetbrains.annotations.Nullable;
 import java.util.List;
 
 /**
- * 3D Cinema Surround Speaker Block.
- * - Auto-pairs to the nearest CinemaScreenBlockEntity within 64 blocks when placed, automatically selecting
- *   Left / Right / Surround channel based on its position relative to the screen!
- * - Right-click with empty hand to cycle channel: Left (L) -> Right (R) -> Surround (M).
- * - Right-click with a paired Cinema Remote to re-bind to a specific screen.
+ * Unified speaker block supporting all 3 realistic cinema speaker types:
+ * - MAIN_TOWER (落地主音箱): Left / Right main high-output stereo towers (high-pass crossover when Subwoofer active)
+ * - SUBWOOFER (影院重低音炮): Dedicated LFE low-pass (<140Hz) chest-rumbling sub-bass cabinet
+ * - SURROUND_WALL (中置/环绕音箱): Center Vocal dialogue enhancer (C) or Left/Right/Rear Surround monitors (SL/SR)
  */
 public class CinemaSpeakerBlock extends BaseEntityBlock {
-    public static final MapCodec<CinemaSpeakerBlock> CODEC = simpleCodec(CinemaSpeakerBlock::new);
+    public static final MapCodec<CinemaSpeakerBlock> CODEC = simpleCodec(p -> new CinemaSpeakerBlock(SpeakerType.SURROUND_WALL, p));
     public static final DirectionProperty FACING = HorizontalDirectionalBlock.FACING;
 
-    private static final VoxelShape SHAPE_NORTH = Block.box(2.0D, 0.0D, 3.0D, 14.0D, 16.0D, 16.0D);
-    private static final VoxelShape SHAPE_SOUTH = Block.box(2.0D, 0.0D, 0.0D, 14.0D, 16.0D, 13.0D);
-    private static final VoxelShape SHAPE_WEST = Block.box(3.0D, 0.0D, 2.0D, 16.0D, 16.0D, 14.0D);
-    private static final VoxelShape SHAPE_EAST = Block.box(0.0D, 0.0D, 2.0D, 13.0D, 16.0D, 14.0D);
+    private static final VoxelShape WALL_NORTH = Block.box(2.0D, 0.0D, 3.0D, 14.0D, 16.0D, 16.0D);
+    private static final VoxelShape WALL_SOUTH = Block.box(2.0D, 0.0D, 0.0D, 14.0D, 16.0D, 13.0D);
+    private static final VoxelShape WALL_WEST = Block.box(3.0D, 0.0D, 2.0D, 16.0D, 16.0D, 14.0D);
+    private static final VoxelShape WALL_EAST = Block.box(0.0D, 0.0D, 2.0D, 13.0D, 16.0D, 14.0D);
 
-    public CinemaSpeakerBlock(Properties properties) {
+    private static final VoxelShape MAIN_TOWER_SHAPE = Block.box(2.0D, 0.0D, 2.0D, 14.0D, 16.0D, 14.0D);
+    private static final VoxelShape SUBWOOFER_SHAPE = Block.box(1.0D, 0.0D, 1.0D, 15.0D, 14.0D, 15.0D);
+
+    private final SpeakerType speakerType;
+
+    public CinemaSpeakerBlock(SpeakerType speakerType, Properties properties) {
         super(properties);
+        this.speakerType = speakerType;
         this.registerDefaultState(this.stateDefinition.any().setValue(FACING, Direction.NORTH));
+    }
+
+    public SpeakerType getSpeakerType() {
+        return speakerType;
     }
 
     @Override
@@ -69,11 +79,17 @@ public class CinemaSpeakerBlock extends BaseEntityBlock {
 
     @Override
     protected VoxelShape getShape(BlockState state, BlockGetter level, BlockPos pos, CollisionContext context) {
+        if (speakerType == SpeakerType.MAIN_TOWER) {
+            return MAIN_TOWER_SHAPE;
+        }
+        if (speakerType == SpeakerType.SUBWOOFER) {
+            return SUBWOOFER_SHAPE;
+        }
         return switch (state.getValue(FACING)) {
-            case SOUTH -> SHAPE_SOUTH;
-            case WEST -> SHAPE_WEST;
-            case EAST -> SHAPE_EAST;
-            default -> SHAPE_NORTH;
+            case SOUTH -> WALL_SOUTH;
+            case WEST -> WALL_WEST;
+            case EAST -> WALL_EAST;
+            default -> WALL_NORTH;
         };
     }
 
@@ -108,20 +124,39 @@ public class CinemaSpeakerBlock extends BaseEntityBlock {
     public void setPlacedBy(Level level, BlockPos pos, BlockState state, @Nullable LivingEntity placer, ItemStack stack) {
         super.setPlacedBy(level, pos, state, placer, stack);
         if (level instanceof ServerLevel serverLevel && level.getBlockEntity(pos) instanceof CinemaSpeakerBlockEntity speakerBe) {
-            CinemaScreenBlockEntity nearest = findNearestScreen(serverLevel, pos, 64.0D);
-            if (nearest != null) {
-                SpeakerChannel autoChannel = inferChannelForPosition(nearest, pos);
-                speakerBe.bindToScreen(nearest.getBlockPos(), autoChannel);
+            // 1. Prefer connecting to nearest AV Amplifier within 48 blocks!
+            CinemaAmplifierBlockEntity nearestAmp = findNearestAmplifier(serverLevel, pos, 48.0D);
+            if (nearestAmp != null) {
+                CinemaScreenBlockEntity linkedScr = nearestAmp.getBoundScreenPos() != null
+                        && serverLevel.isLoaded(nearestAmp.getBoundScreenPos())
+                        && serverLevel.getBlockEntity(nearestAmp.getBoundScreenPos()) instanceof CinemaScreenBlockEntity s ? s : null;
+                SpeakerChannel autoCh = inferChannelForPosition(speakerType, linkedScr, pos);
+                speakerBe.bindToAmplifier(nearestAmp.getBlockPos(), autoCh);
                 if (placer instanceof Player p) {
                     p.displayClientMessage(Component.literal(
-                            "§a✔ 音响已接入幕布 §f[" + nearest.getBlockPos().toShortString() + "] §7· 声道: "
-                                    + autoChannel.coloredLabel() + " §8(右键切换)"),
+                            "§a✔ " + speakerType.displayName() + "已并入 AV功放 §f[" + nearestAmp.getBlockPos().toShortString()
+                                    + "] §7· 声道: " + autoCh.coloredLabel()),
+                            true
+                    );
+                }
+                return;
+            }
+
+            // 2. Fallback: connect directly to nearest Cinema Screen within 48 blocks
+            CinemaScreenBlockEntity nearestScreen = CinemaAmplifierBlock.findNearestScreen(serverLevel, pos, 48.0D);
+            if (nearestScreen != null) {
+                SpeakerChannel autoCh = inferChannelForPosition(speakerType, nearestScreen, pos);
+                speakerBe.bindToScreen(nearestScreen.getBlockPos(), autoCh);
+                if (placer instanceof Player p) {
+                    p.displayClientMessage(Component.literal(
+                            "§a✔ " + speakerType.displayName() + "已直连幕布 §f[" + nearestScreen.getBlockPos().toShortString()
+                                    + "] §7· 声道: " + autoCh.coloredLabel()),
                             true
                     );
                 }
             } else if (placer instanceof Player p) {
                 p.displayClientMessage(Component.literal(
-                        "§e提示: 附近未找到幕布，可手持已配对的【放映遥控器】右键此音响完成绑定"),
+                        "§e提示: 可使用【音频调音线钳】将此音箱接入 AV 功放主机"),
                         true
                 );
             }
@@ -135,30 +170,27 @@ public class CinemaSpeakerBlock extends BaseEntityBlock {
         }
         int requiredPerm = NeoCinemaConfig.COMMON.controlPermissionLevel.get();
         if (!player.hasPermissions(requiredPerm)) {
-            player.displayClientMessage(Component.literal("§c[NeoCinema] 你没有调整影院音响的权限！"), true);
+            player.displayClientMessage(Component.literal("§c[NeoCinema] 你没有调整音响的权限！"), true);
             return InteractionResult.CONSUME;
         }
         if (level.getBlockEntity(pos) instanceof CinemaSpeakerBlockEntity speakerBe) {
-            if (speakerBe.getBoundScreenPos() == null && level instanceof ServerLevel serverLevel) {
-                CinemaScreenBlockEntity nearest = findNearestScreen(serverLevel, pos, 64.0D);
-                if (nearest != null) {
-                    SpeakerChannel auto = inferChannelForPosition(nearest, pos);
-                    speakerBe.bindToScreen(nearest.getBlockPos(), auto);
-                    level.playSound(null, pos, SoundEvents.EXPERIENCE_ORB_PICKUP, SoundSource.BLOCKS, 0.6F, 1.2F);
-                    player.displayClientMessage(Component.literal(
-                            "§a✔ 音响已自动绑定幕布 §f[" + nearest.getBlockPos().toShortString() + "] §7· 声道: "
-                                    + auto.coloredLabel()),
-                            true
-                    );
-                    return InteractionResult.CONSUME;
-                }
+            String targetDesc = speakerBe.getBoundAmplifierPos() != null
+                    ? (" §7[功放 " + speakerBe.getBoundAmplifierPos().toShortString() + "]")
+                    : (speakerBe.getBoundScreenPos() != null
+                            ? (" §7[直连幕布 " + speakerBe.getBoundScreenPos().toShortString() + "]")
+                            : " §e[未接线]");
+
+            if (speakerType == SpeakerType.SUBWOOFER) {
+                level.playSound(null, pos, SoundEvents.NOTE_BLOCK_BASEDRUM.value(), SoundSource.BLOCKS, 1.1F, 0.55F);
+                player.displayClientMessage(Component.literal(
+                        "💥 影院重低音炮 (LFE 低通分频 <140Hz)" + targetDesc), true);
+                return InteractionResult.CONSUME;
             }
+
             SpeakerChannel next = speakerBe.cycleChannel();
             level.playSound(null, pos, SoundEvents.UI_BUTTON_CLICK.value(), SoundSource.BLOCKS, 0.6F, 1.25F);
-            String boundInfo = speakerBe.getBoundScreenPos() != null
-                    ? (" §7[幕布 " + speakerBe.getBoundScreenPos().toShortString() + "]")
-                    : " §e[未绑定幕布]";
-            player.displayClientMessage(Component.literal("🔊 音响声道已切换为: " + next.coloredLabel() + boundInfo), true);
+            player.displayClientMessage(Component.literal(
+                    "🔊 " + speakerType.displayName() + "声道切换为: " + next.coloredLabel() + targetDesc), true);
         }
         return InteractionResult.CONSUME;
     }
@@ -175,39 +207,62 @@ public class CinemaSpeakerBlock extends BaseEntityBlock {
 
     @Override
     public void appendHoverText(ItemStack stack, Item.TooltipContext context, List<Component> tooltipComponents, TooltipFlag tooltipFlag) {
-        tooltipComponents.add(Component.literal("§7放置在影院内自动接入附近放映幕布，构建 3D 立体声场"));
-        tooltipComponents.add(Component.literal("§8• 空手右键：切换 左声道(L) / 右声道(R) / 环绕混合(M)"));
-        tooltipComponents.add(Component.literal("§8• 手持已配对遥控器右键：指定绑定到对应幕布"));
-        tooltipComponents.add(Component.literal("§8• 支持墙体与羊毛吸音棉真实隔音"));
+        switch (speakerType) {
+            case MAIN_TOWER -> {
+                tooltipComponents.add(Component.literal("§7高功率双单元落地主音箱，摆放在银幕左右两侧"));
+                tooltipComponents.add(Component.literal("§8• 空手右键：切换 左主声道(L) / 右主声道(R)"));
+                tooltipComponents.add(Component.literal("§8• 接入低音炮后自动开启高通分频，中高音更通透"));
+            }
+            case SUBWOOFER -> {
+                tooltipComponents.add(Component.literal("§7大口径 LFE 影院重低音炮，硬件低通滤波只出深沉重低音"));
+                tooltipComponents.add(Component.literal("§8• 建议摆放在银幕前排地面或影厅墙角"));
+                tooltipComponents.add(Component.literal("§8• 可在【AV功放主机】面板独立调节重低音推力"));
+            }
+            case SURROUND_WALL -> {
+                tooltipComponents.add(Component.literal("§7多功能中置人声箱 / 侧后墙环绕卫星音箱"));
+                tooltipComponents.add(Component.literal("§8• 空手右键：切换 中置人声(C) / 左环绕(L) / 右环绕(R) / 混合(M)"));
+                tooltipComponents.add(Component.literal("§8• 设为中置放银幕正下方可显著提升电影人物对白清晰度"));
+            }
+        }
     }
 
-    public static SpeakerChannel inferChannelForPosition(CinemaScreenBlockEntity screenBe, BlockPos speakerPos) {
+    public static SpeakerChannel inferChannelForPosition(SpeakerType type,
+                                                         @Nullable CinemaScreenBlockEntity screenBe,
+                                                         BlockPos speakerPos) {
+        if (type == SpeakerType.SUBWOOFER) {
+            return SpeakerChannel.SUBWOOFER;
+        }
+        if (screenBe == null) {
+            return type == SpeakerType.MAIN_TOWER ? SpeakerChannel.LEFT : SpeakerChannel.CENTER;
+        }
         BlockState bs = screenBe.getBlockState();
         if (!bs.hasProperty(CinemaScreenBlock.FACING)) {
-            return SpeakerChannel.SURROUND;
+            return type == SpeakerType.MAIN_TOWER ? SpeakerChannel.LEFT : SpeakerChannel.CENTER;
         }
         Direction facing = bs.getValue(CinemaScreenBlock.FACING);
-        // Audience faces AGAINST screen's outward facing: when standing in audience looking at screen,
-        // audience's RIGHT is facing.getCounterClockWise(), audience's LEFT is facing.getClockWise()!
         Direction audienceRight = facing.getCounterClockWise();
         int dx = speakerPos.getX() - screenBe.getBlockPos().getX();
         int dz = speakerPos.getZ() - screenBe.getBlockPos().getZ();
         int projAudienceRight = dx * audienceRight.getStepX() + dz * audienceRight.getStepZ();
+
+        if (type == SpeakerType.MAIN_TOWER) {
+            return projAudienceRight >= 0 ? SpeakerChannel.RIGHT : SpeakerChannel.LEFT;
+        }
         if (projAudienceRight <= -2) {
             return SpeakerChannel.LEFT;
         }
         if (projAudienceRight >= 2) {
             return SpeakerChannel.RIGHT;
         }
-        return SpeakerChannel.SURROUND;
+        return SpeakerChannel.CENTER;
     }
 
     @Nullable
-    private static CinemaScreenBlockEntity findNearestScreen(ServerLevel level, BlockPos origin, double maxRadius) {
+    public static CinemaAmplifierBlockEntity findNearestAmplifier(ServerLevel level, BlockPos origin, double maxRadius) {
         int cx0 = origin.getX() >> 4;
         int cz0 = origin.getZ() >> 4;
         int chunkRadius = ((int) Math.ceil(maxRadius)) >> 4;
-        CinemaScreenBlockEntity best = null;
+        CinemaAmplifierBlockEntity best = null;
         double bestDistSq = maxRadius * maxRadius;
 
         for (int dx = -chunkRadius; dx <= chunkRadius; dx++) {
@@ -217,11 +272,11 @@ public class CinemaSpeakerBlock extends BaseEntityBlock {
                 if (!level.hasChunk(cx, cz)) continue;
                 LevelChunk chunk = level.getChunk(cx, cz);
                 for (BlockEntity be : chunk.getBlockEntities().values()) {
-                    if (be instanceof CinemaScreenBlockEntity screenBe) {
+                    if (be instanceof CinemaAmplifierBlockEntity ampBe) {
                         double dSq = be.getBlockPos().distSqr(origin);
                         if (dSq < bestDistSq) {
                             bestDistSq = dSq;
-                            best = screenBe;
+                            best = ampBe;
                         }
                     }
                 }

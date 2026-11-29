@@ -1,12 +1,16 @@
 package com.neocinema.registry;
 
 import com.neocinema.NeoCinemaMod;
+import com.neocinema.block.CinemaAmplifierBlock;
+import com.neocinema.block.CinemaAmplifierBlockEntity;
 import com.neocinema.block.CinemaScreenBlock;
 import com.neocinema.block.CinemaScreenBlockEntity;
 import com.neocinema.block.CinemaScreenPartBlock;
 import com.neocinema.block.CinemaSpeakerBlock;
 import com.neocinema.block.CinemaSpeakerBlockEntity;
+import com.neocinema.item.AudioTunerItem;
 import com.neocinema.item.CinemaRemoteItem;
+import com.neocinema.sync.SpeakerType;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.BlockItem;
@@ -50,19 +54,65 @@ public final class ModRegistries {
                     .noLootTable())
     );
 
+    public static final DeferredBlock<CinemaAmplifierBlock> CINEMA_AMPLIFIER_BLOCK = BLOCKS.register(
+            "cinema_amplifier",
+            () -> new CinemaAmplifierBlock(BlockBehaviour.Properties.of()
+                    .mapColor(MapColor.COLOR_BLACK)
+                    .strength(2.5F, 6.0F)
+                    .sound(SoundType.METAL)
+                    .noOcclusion()
+                    .lightLevel(state -> 3))
+    );
+
+    public static final DeferredBlock<CinemaSpeakerBlock> CINEMA_MAIN_SPEAKER_BLOCK = BLOCKS.register(
+            "cinema_main_speaker",
+            () -> new CinemaSpeakerBlock(SpeakerType.MAIN_TOWER, BlockBehaviour.Properties.of()
+                    .mapColor(MapColor.COLOR_BLACK)
+                    .strength(2.2F, 5.5F)
+                    .sound(SoundType.WOOD)
+                    .noOcclusion())
+    );
+
+    public static final DeferredBlock<CinemaSpeakerBlock> CINEMA_SUBWOOFER_BLOCK = BLOCKS.register(
+            "cinema_subwoofer",
+            () -> new CinemaSpeakerBlock(SpeakerType.SUBWOOFER, BlockBehaviour.Properties.of()
+                    .mapColor(MapColor.COLOR_BLACK)
+                    .strength(2.5F, 6.0F)
+                    .sound(SoundType.WOOD)
+                    .noOcclusion())
+    );
+
+    public static final DeferredBlock<CinemaSpeakerBlock> CINEMA_SPEAKER_BLOCK = BLOCKS.register(
+            "cinema_speaker",
+            () -> new CinemaSpeakerBlock(SpeakerType.SURROUND_WALL, BlockBehaviour.Properties.of()
+                    .mapColor(MapColor.COLOR_BLACK)
+                    .strength(2.0F, 5.0F)
+                    .sound(SoundType.WOOD)
+                    .noOcclusion())
+    );
+
     public static final DeferredItem<BlockItem> CINEMA_SCREEN_ITEM = ITEMS.registerSimpleBlockItem(
             "cinema_screen",
             CINEMA_SCREEN_BLOCK,
             new Item.Properties()
     );
 
-    public static final DeferredBlock<CinemaSpeakerBlock> CINEMA_SPEAKER_BLOCK = BLOCKS.register(
-            "cinema_speaker",
-            () -> new CinemaSpeakerBlock(BlockBehaviour.Properties.of()
-                    .mapColor(MapColor.COLOR_BLACK)
-                    .strength(2.0F, 5.0F)
-                    .sound(SoundType.WOOD)
-                    .noOcclusion())
+    public static final DeferredItem<BlockItem> CINEMA_AMPLIFIER_ITEM = ITEMS.registerSimpleBlockItem(
+            "cinema_amplifier",
+            CINEMA_AMPLIFIER_BLOCK,
+            new Item.Properties()
+    );
+
+    public static final DeferredItem<BlockItem> CINEMA_MAIN_SPEAKER_ITEM = ITEMS.registerSimpleBlockItem(
+            "cinema_main_speaker",
+            CINEMA_MAIN_SPEAKER_BLOCK,
+            new Item.Properties()
+    );
+
+    public static final DeferredItem<BlockItem> CINEMA_SUBWOOFER_ITEM = ITEMS.registerSimpleBlockItem(
+            "cinema_subwoofer",
+            CINEMA_SUBWOOFER_BLOCK,
+            new Item.Properties()
     );
 
     public static final DeferredItem<BlockItem> CINEMA_SPEAKER_ITEM = ITEMS.registerSimpleBlockItem(
@@ -76,6 +126,11 @@ public final class ModRegistries {
             () -> new CinemaRemoteItem(new Item.Properties().stacksTo(1))
     );
 
+    public static final DeferredItem<AudioTunerItem> AUDIO_TUNER_ITEM = ITEMS.register(
+            "audio_tuner",
+            () -> new AudioTunerItem(new Item.Properties().stacksTo(1))
+    );
+
     @SuppressWarnings("DataFlowIssue")
     public static final DeferredHolder<BlockEntityType<?>, BlockEntityType<CinemaScreenBlockEntity>> CINEMA_SCREEN_BE =
             BLOCK_ENTITIES.register(
@@ -87,12 +142,24 @@ public final class ModRegistries {
             );
 
     @SuppressWarnings("DataFlowIssue")
+    public static final DeferredHolder<BlockEntityType<?>, BlockEntityType<CinemaAmplifierBlockEntity>> CINEMA_AMPLIFIER_BE =
+            BLOCK_ENTITIES.register(
+                    "cinema_amplifier",
+                    () -> BlockEntityType.Builder.of(
+                            CinemaAmplifierBlockEntity::new,
+                            CINEMA_AMPLIFIER_BLOCK.get()
+                    ).build(null)
+            );
+
+    @SuppressWarnings("DataFlowIssue")
     public static final DeferredHolder<BlockEntityType<?>, BlockEntityType<CinemaSpeakerBlockEntity>> CINEMA_SPEAKER_BE =
             BLOCK_ENTITIES.register(
                     "cinema_speaker",
                     () -> BlockEntityType.Builder.of(
                             CinemaSpeakerBlockEntity::new,
-                            CINEMA_SPEAKER_BLOCK.get()
+                            CINEMA_SPEAKER_BLOCK.get(),
+                            CINEMA_MAIN_SPEAKER_BLOCK.get(),
+                            CINEMA_SUBWOOFER_BLOCK.get()
                     ).build(null)
             );
 
@@ -103,7 +170,11 @@ public final class ModRegistries {
                     .icon(() -> CINEMA_SCREEN_ITEM.get().getDefaultInstance())
                     .displayItems((params, output) -> {
                         output.accept(CINEMA_SCREEN_ITEM.get());
+                        output.accept(CINEMA_AMPLIFIER_ITEM.get());
+                        output.accept(CINEMA_MAIN_SPEAKER_ITEM.get());
+                        output.accept(CINEMA_SUBWOOFER_ITEM.get());
                         output.accept(CINEMA_SPEAKER_ITEM.get());
+                        output.accept(AUDIO_TUNER_ITEM.get());
                         output.accept(CINEMA_REMOTE_ITEM.get());
                     })
                     .build()
