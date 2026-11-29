@@ -15,4 +15,6 @@ public interface ClientPacketHandler {
     void onOpenGui(BlockPos pos, CinemaPlaybackState state, List<String> localFiles);
 
     void onLocalFilesList(BlockPos pos, List<String> localFiles);
+
+    void onSharedBiliSync(boolean active, String accountName, String vipLabel, String cookie);
 }

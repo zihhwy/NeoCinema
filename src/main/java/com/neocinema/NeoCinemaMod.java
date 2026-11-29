@@ -6,6 +6,7 @@ import com.neocinema.config.NeoCinemaConfig;
 import com.neocinema.network.ModNetwork;
 import com.neocinema.registry.ModRegistries;
 import com.neocinema.server.LocalMediaHttpServer;
+import com.neocinema.server.ServerBiliCredentialManager;
 import net.minecraft.server.level.ServerPlayer;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.ModContainer;
@@ -42,6 +43,7 @@ public class NeoCinemaMod {
 
     private void onServerStarting(ServerStartingEvent event) {
         LocalMediaHttpServer.getInstance().start(event.getServer());
+        ServerBiliCredentialManager.getInstance().load(event.getServer());
     }
 
     private void onServerStopping(ServerStoppingEvent event) {
@@ -50,11 +52,11 @@ public class NeoCinemaMod {
 
     private void onPlayerLoggedIn(PlayerEvent.PlayerLoggedInEvent event) {
         if (event.getEntity() instanceof ServerPlayer serverPlayer) {
-            // Send an initial server timestamp immediately so client clock has a baseline before its NTP burst finishes
             PacketDistributor.sendToPlayer(serverPlayer, new ModNetwork.ClockSyncPongPayload(
                     System.currentTimeMillis(),
                     System.currentTimeMillis()
             ));
+            ServerBiliCredentialManager.getInstance().sendToPlayer(serverPlayer);
         }
     }
 }

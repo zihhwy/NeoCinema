@@ -37,6 +37,8 @@ public final class NeoCinemaConfig {
         public final ModConfigSpec.IntValue ytDlpTimeoutSeconds;
 
         public final ModConfigSpec.IntValue controlPermissionLevel;
+        public final ModConfigSpec.BooleanValue allowSharedBiliCredential;
+        public final ModConfigSpec.IntValue sharedBiliPermissionLevel;
         public final ModConfigSpec.IntValue maxScreenWidth;
         public final ModConfigSpec.IntValue maxScreenHeight;
 
@@ -84,6 +86,12 @@ public final class NeoCinemaConfig {
             controlPermissionLevel = builder
                     .comment("Minimum permission level required to control screens (0 = all players, 2 = OPs only)")
                     .defineInRange("controlPermissionLevel", 0, 0, 4);
+            allowSharedBiliCredential = builder
+                    .comment("Allow server owner/OPs to share a Bilibili login credential so all players enjoy 1080P/4K without scanning individually")
+                    .define("allowSharedBiliCredential", true);
+            sharedBiliPermissionLevel = builder
+                    .comment("Permission level required to toggle/upload the server-wide shared Bilibili HD credential (2 = OPs/Host, 0 = anyone)")
+                    .defineInRange("sharedBiliPermissionLevel", 2, 0, 4);
             maxScreenWidth = builder
                     .comment("Maximum allowed screen width in blocks")
                     .defineInRange("maxScreenWidth", 32, 1, 64);
@@ -97,6 +105,7 @@ public final class NeoCinemaConfig {
     public static final class Client {
         public final ModConfigSpec.BooleanValue enableRendering;
         public final ModConfigSpec.DoubleValue clientVolumeMultiplier;
+        public final ModConfigSpec.ConfigValue<String> preferredQuality;
         public final ModConfigSpec.ConfigValue<String> customLibVlcPath;
         public final ModConfigSpec.IntValue maxDecodeDistance;
         public final ModConfigSpec.IntValue networkCachingMs;
@@ -111,6 +120,9 @@ public final class NeoCinemaConfig {
             clientVolumeMultiplier = builder
                     .comment("Personal client volume multiplier for all cinema screens (0.0 = mute, 1.0 = 100%, 2.0 = 200%)")
                     .defineInRange("clientVolumeMultiplier", 1.0D, 0.0D, 2.0D);
+            preferredQuality = builder
+                    .comment("Preferred stream resolution tier: '720P', '1080P', or '4K' (4K/1080P60 on Bilibili requires Bilibili login or server shared HD)")
+                    .define("preferredQuality", "1080P");
             customLibVlcPath = builder
                     .comment("Optional custom directory containing LibVLC native libraries (libvlc.dll / libvlc.so / libvlc.dylib). Leave empty for automatic VLC / WATERMeDIA detection.")
                     .define("customLibVlcPath", "");

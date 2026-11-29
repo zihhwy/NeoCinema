@@ -4,6 +4,7 @@ import com.neocinema.NeoCinemaMod;
 import com.neocinema.block.CinemaScreenBlockEntity;
 import com.neocinema.config.NeoCinemaConfig;
 import com.neocinema.server.LocalMediaHttpServer;
+import com.neocinema.server.ServerBiliCredentialManager;
 import com.neocinema.sync.CinemaPlaybackState;
 import com.neocinema.sync.ClientClockSync;
 import io.netty.buffer.ByteBuf;
@@ -46,6 +47,8 @@ public final class ModNetwork {
         registrar.playToClient(OpenCinemaGuiPayload.TYPE, OpenCinemaGuiPayload.STREAM_CODEC, OpenCinemaGuiPayload::handle);
         registrar.playToClient(LocalFilesListPayload.TYPE, LocalFilesListPayload.STREAM_CODEC, LocalFilesListPayload::handle);
         registrar.playToServer(CinemaControlActionPayload.TYPE, CinemaControlActionPayload.STREAM_CODEC, CinemaControlActionPayload::handle);
+        registrar.playToClient(SharedBiliCredentialSyncPayload.TYPE, SharedBiliCredentialSyncPayload.STREAM_CODEC, SharedBiliCredentialSyncPayload::handle);
+        registrar.playToServer(UpdateSharedBiliCredentialPayload.TYPE, UpdateSharedBiliCredentialPayload.STREAM_CODEC, UpdateSharedBiliCredentialPayload::handle);
     }
 
     // 1. Clock Sync Ping (Client -> Server)
@@ -367,6 +370,126 @@ public final class ModNetwork {
                     default -> {
                     }
                 }
+            });
+        }
+    }
+
+    // 7. Server -> Client Shared Bilibili HD Credential Sync
+    public record SharedBiliCredentialSyncPayload(
+            boolean active,
+            String accountName,
+            String vipLabel,
+            String cookie
+    ) implements CustomPacketPayload {
+        public static final Type<SharedBiliCredentialSyncPayload> TYPE =
+                new Type<>(ResourceLocation.fromNamespaceAndPath(NeoCinemaMod.MOD_ID, "shared_bili_sync"));
+        public static final StreamCodec<ByteBuf, SharedBiliCredentialSyncPayload> STREAM_CODEC = StreamCodec.of(
+                SharedBiliCredentialSyncPayload::encode,
+                SharedBiliCredentialSyncPayload::decode
+        );
+
+        private static void encode(ByteBuf raw, SharedBiliCredentialSyncPayload p) {
+            FriendlyByteBuf buf = new FriendlyByteBuf(raw);
+            buf.writeBoolean(p.active);
+            buf.writeUtf(p.accountName == null ? "" : p.accountName, 256);
+            buf.writeUtf(p.vipLabel == null ? "" : p.vipLabel, 256);
+            buf.writeUtf(p.cookie == null ? "" : p.cookie, 8192);
+        }
+
+        private static SharedBiliCredentialSyncPayload decode(ByteBuf raw) {
+            FriendlyByteBuf buf = new FriendlyByteBuf(raw);
+            return new SharedBiliCredentialSyncPayload(
+                    buf.readBoolean(),
+                    buf.readUtf(256),
+                    buf.readUtf(256),
+                    buf.readUtf(8192)
+            );
+        }
+
+        @Override
+        public Type<? extends CustomPacketPayload> type() {
+            return TYPE;
+        }
+
+        public static void handle(SharedBiliCredentialSyncPayload payload, IPayloadContext context) {
+            context.enqueueWork(() -> {
+                ClientPacketHandler h = clientHandler;
+                if (h != null) {
+                    h.onSharedBiliSync(payload.active(), payload.accountName(), payload.vipLabel(), payload.cookie());
+                }
+            });
+        }
+    }
+
+    // 8. Client -> Server Toggle/Upload Server-Wide Shared Bilibili HD Credential
+    public record UpdateSharedBiliCredentialPayload(
+            boolean enable,
+            String accountName,
+            String vipLabel,
+            String cookie
+    ) implements CustomPacketPayload {
+        public static final Type<UpdateSharedBiliCredentialPayload> TYPE =
+                new Type<>(ResourceLocation.fromNamespaceAndPath(NeoCinemaMod.MOD_ID, "update_shared_bili"));
+        public static final StreamCodec<ByteBuf, UpdateSharedBiliCredentialPayload> STREAM_CODEC = StreamCodec.of(
+                UpdateSharedBiliCredentialPayload::encode,
+                UpdateSharedBiliCredentialPayload::decode
+        );
+
+        private static void encode(ByteBuf raw, UpdateSharedBiliCredentialPayload p) {
+            FriendlyByteBuf buf = new FriendlyByteBuf(raw);
+            buf.writeBoolean(p.enable);
+            buf.writeUtf(p.accountName == null ? "" : p.accountName, 256);
+            buf.writeUtf(p.vipLabel == null ? "" : p.vipLabel, 256);
+            buf.writeUtf(p.cookie == null ? "" : p.cookie, 8192);
+        }
+
+        private static UpdateSharedBiliCredentialPayload decode(ByteBuf raw) {
+            FriendlyByteBuf buf = new FriendlyByteBuf(raw);
+            return new UpdateSharedBiliCredentialPayload(
+                    buf.readBoolean(),
+                    buf.readUtf(256),
+                    buf.readUtf(256),
+                    buf.readUtf(8192)
+            );
+        }
+
+        @Override
+        public Type<? extends CustomPacketPayload> type() {
+            return TYPE;
+        }
+
+        public static void handle(UpdateSharedBiliCredentialPayload payload, IPayloadContext context) {
+            context.enqueueWork(() -> {
+                if (!(context.player() instanceof ServerPlayer player)) {
+                    return;
+                }
+                if (!NeoCinemaConfig.COMMON.allowSharedBiliCredential.get()) {
+                    player.displayClientMessage(
+                            net.minecraft.network.chat.Component.literal("§c[NeoCinema] 服务端配置已禁用全服共享 B站高清功能！"),
+                            false
+                    );
+                    return;
+                }
+                int reqPerm = NeoCinemaConfig.COMMON.sharedBiliPermissionLevel.get();
+                boolean isHost = player.server != null && player.server.isSingleplayerOwner(player.getGameProfile());
+                if (!isHost && !player.hasPermissions(reqPerm)) {
+                    player.displayClientMessage(
+                            net.minecraft.network.chat.Component.literal("§c[NeoCinema] 仅服主/OP 可开关全服共享高清（服务端后台输入 /op "
+                                    + player.getGameProfile().getName() + " 即可授权）"),
+                            false
+                    );
+                    return;
+                }
+                ServerBiliCredentialManager.getInstance().updateAndBroadcast(
+                        payload.enable(),
+                        payload.accountName(),
+                        payload.vipLabel(),
+                        payload.cookie()
+                );
+                String tip = payload.enable()
+                        ? ("§a[NeoCinema] 已开启全服共享 B站超清凭证 (账号: " + payload.accountName() + ")，全服玩家现可直接观看 1080P/4K！")
+                        : "§e[NeoCinema] 已关闭并清除服务端共享 B站凭证。";
+                player.displayClientMessage(net.minecraft.network.chat.Component.literal(tip), false);
             });
         }
     }

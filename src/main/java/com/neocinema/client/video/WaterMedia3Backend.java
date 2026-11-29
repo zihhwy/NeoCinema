@@ -2,6 +2,7 @@ package com.neocinema.client.video;
 
 import com.mojang.logging.LogUtils;
 import com.neocinema.NeoCinemaMod;
+import com.neocinema.config.NeoCinemaConfig;
 import com.neocinema.network.ModNetwork;
 import com.neocinema.sync.CinemaPlaybackState;
 import com.neocinema.sync.ClientClockSync;
@@ -156,7 +157,7 @@ public final class WaterMedia3Backend {
             return errorDetail;
         }
 
-        public void openAsync(String effectiveUrl, CinemaPlaybackState initialState) {
+        public void openAsync(String effectiveUrl, CinemaPlaybackState initialState, boolean forceReloadCache) {
             closeCurrentAsync();
             this.opening = true;
             this.playbackError = false;
@@ -180,7 +181,7 @@ public final class WaterMedia3Backend {
                     }
                     final Thread finalGlThread = glThread;
 
-                    // Route live.bilibili.com through NeoCinemaBiliLive Platform so FFDecoder gets Referer + User-Agent headers!
+                    // Route live.bilibili.com through NeoCinemaBiliLive Platform so FFDecoder gets Referer + User-Agent + Cookie headers!
                     isReady();
                     String targetMrlInput = LiveStreamResolver.isBilibiliLiveUrl(effectiveUrl)
                             ? LiveStreamResolver.toInternalWaterMediaUri(effectiveUrl)
@@ -188,8 +189,8 @@ public final class WaterMedia3Backend {
                     if (disposed.get()) return;
 
                     MRL mrl = PlayerAPI.mrl(targetMrlInput);
-                    // Only reload if returned from cache (not already fetching), so live resync gets a fresh CDN token without double-fetching
-                    if ((initialState.live() || LiveStreamResolver.isBilibiliLiveUrl(effectiveUrl))
+                    // Reload cached MRL when live stream or after Bilibili login/quality upgrade so 1080P60/4K streams are freshly fetched!
+                    if ((forceReloadCache || initialState.live() || LiveStreamResolver.isBilibiliLiveUrl(effectiveUrl))
                             && mrl.status() != MRL.Status.FETCHING) {
                         mrl = mrl.reload();
                     }
@@ -221,11 +222,7 @@ public final class WaterMedia3Backend {
                         return;
                     }
 
-                    try {
-                        mp.quality(MediaQuality.HIGHER);
-                        mp.scale(1920, 1080);
-                    } catch (Exception ignored) {
-                    }
+                    applyConfiguredQuality(mp);
 
                     boolean isLiveStream = initialState.live() || mp.live();
                     if (!isLiveStream) {
@@ -426,6 +423,23 @@ public final class WaterMedia3Backend {
                 applySpeed(mp, nudged);
             } else if (absDrift <= effectiveSoftExit && mp.canSpeed()) {
                 applySpeed(mp, baseSpeed);
+            }
+        }
+
+        private static void applyConfiguredQuality(MediaPlayer mp) {
+            try {
+                String pref = NeoCinemaConfig.CLIENT.preferredQuality.get();
+                if ("720P".equalsIgnoreCase(pref)) {
+                    mp.quality(MediaQuality.MEDIUM); // height=720
+                    mp.scale(1280, 720);
+                } else if ("4K".equalsIgnoreCase(pref)) {
+                    mp.quality(MediaQuality.HIGHEST); // height=2160 (falls back to 1080P60/1080P+ when video is 1080p)
+                    mp.scale(3840, 2160);
+                } else {
+                    mp.quality(MediaQuality.HIGH); // height=1080 (1080P / 1080P60)
+                    mp.scale(1920, 1080);
+                }
+            } catch (Exception ignored) {
             }
         }
 

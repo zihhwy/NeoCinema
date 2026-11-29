@@ -81,6 +81,11 @@ public final class ScreenVideoPlayer {
     private String loadedEffectiveUrl = "";
     private String loadedAudioSlaveUrl = "";
     private long loadedLiveAnchorMs = -1L;
+    private volatile boolean forceReloadNextTick = false;
+
+    public void requestForceReload() {
+        this.forceReloadNextTick = true;
+    }
     private volatile boolean vlcMediaOpened = false;
     private volatile boolean vlcPlaybackError = false;
     private volatile String vlcErrorDetail = "";
@@ -151,11 +156,13 @@ public final class ScreenVideoPlayer {
             }
             boolean liveReloadRequested = state.live() && state.playing()
                     && loadedLiveAnchorMs > 0L && loadedLiveAnchorMs != state.anchorServerTimeMs();
-            if (!effectiveUrl.equals(loadedEffectiveUrl) || liveReloadRequested) {
+            boolean forceReload = this.forceReloadNextTick;
+            if (!effectiveUrl.equals(loadedEffectiveUrl) || liveReloadRequested || forceReload) {
+                this.forceReloadNextTick = false;
                 loadedEffectiveUrl = effectiveUrl;
                 loadedAudioSlaveUrl = state.audioSlaveUrl();
                 loadedLiveAnchorMs = state.anchorServerTimeMs();
-                wm3Instance.openAsync(effectiveUrl, state);
+                wm3Instance.openAsync(effectiveUrl, state, forceReload);
                 return;
             }
             wm3Instance.tickSyncAndAudio(state, Math.min(100, spatialVolPercent));

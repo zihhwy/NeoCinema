@@ -38,8 +38,17 @@ public final class LiveStreamResolver {
             .build();
 
     private static volatile String cachedBuvidCookie = "";
+    private static volatile String authCookie = "";
 
     private LiveStreamResolver() {
+    }
+
+    public static void setAuthCookie(String cookie) {
+        authCookie = cookie == null ? "" : cookie.trim();
+    }
+
+    public static String fetchFingerprintCookiePair() {
+        return ensureFingerprintCookie();
     }
 
     public record Result(String url, String title, String referer, String userAgent, String cookie) {
@@ -93,7 +102,10 @@ public final class LiveStreamResolver {
             throw new LiveResolveException("无法从链接识别 B站直播间号");
         }
 
-        String cookie = ensureFingerprintCookie();
+        String fpCookie = ensureFingerprintCookie();
+        String cookie = (authCookie != null && !authCookie.isBlank())
+                ? (authCookie.contains("buvid3=") || fpCookie.isBlank() ? authCookie : (authCookie + "; " + fpCookie))
+                : fpCookie;
 
         // 1. Query get_info / room_init to get real numeric room_id and live_status
         long roomId = Long.parseLong(shortId);

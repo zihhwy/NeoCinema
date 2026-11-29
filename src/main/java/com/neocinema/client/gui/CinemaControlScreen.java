@@ -1,6 +1,9 @@
 package com.neocinema.client.gui;
 
+import com.neocinema.client.ClientCinemaManager;
+import com.neocinema.client.video.ClientBiliAuthManager;
 import com.neocinema.command.CinemaCommand;
+import com.neocinema.config.NeoCinemaConfig;
 import com.neocinema.network.ModNetwork;
 import com.neocinema.sync.CinemaPlaybackState;
 import com.neocinema.sync.ClientClockSync;
@@ -19,19 +22,30 @@ import java.util.Locale;
 
 /**
  * Interactive Cinema Projection Console GUI.
- * Supports VOD & Live Broadcasts (Bilibili Live, YouTube Live, HLS), synchronized playback speed (0.5x ~ 2.0x),
- * server local video browsing, seeking, 3D screen geometry, and spatial audio controls.
+ * Features:
+ * - In-game Bilibili Official QR Code Login modal (unlocks 1080P / 1080P60 / 4K without Chromium!)
+ * - Server-Wide Shared HD Toggle ("服主全服共享高清开关")
+ * - Resolution Quality Switcher (720P / 1080P / 原画4K)
+ * - VOD & Live Broadcasts, Synchronized Speed (0.5x ~ 2.0x), Local File Browser, 3D Screen & Spatial Audio
  */
 public class CinemaControlScreen extends Screen {
-    private static final int PANEL_W = 360;
-    private static final int PANEL_H = 236;
+    private static final int PANEL_W = 376;
+    private static final int PANEL_H = 242;
     private static final float[] SPEED_PRESETS = {0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f};
+    private static final String[] QUALITY_TIERS = {"1080P", "4K", "720P"};
 
     private final BlockPos screenPos;
     private CinemaPlaybackState state;
     private List<String> localFiles;
 
     private EditBox sourceInput;
+    private Button browseFilesBtn;
+    private Button refreshFilesBtn;
+    private Button qualityBtn;
+    private Button biliModalToggleBtn;
+
+    // Main transport & config buttons
+    private final List<Button> mainBodyButtons = new ArrayList<>();
     private Button playPauseBtn;
     private Button stepBackBtn;
     private Button stepFwdBtn;
@@ -39,9 +53,16 @@ public class CinemaControlScreen extends Screen {
     private Button speedBtn;
     private Button loopBtn;
     private Button aspectBtn;
-    private Button browseFilesBtn;
+
+    // Bilibili QR Login & Server-Share Modal buttons
+    private final List<Button> biliModalButtons = new ArrayList<>();
+    private Button qrRefreshBtn;
+    private Button localLogoutBtn;
+    private Button serverShareToggleBtn;
+    private Button closeBiliModalBtn;
 
     private boolean showingFilePicker = false;
+    private boolean showingBiliModal = false;
     private int fileScrollOffset = 0;
     private static final int VISIBLE_FILE_ROWS = 6;
 
@@ -74,18 +95,25 @@ public class CinemaControlScreen extends Screen {
         refreshButtonLabels();
     }
 
+    public void onAuthUpdated() {
+        refreshButtonLabels();
+    }
+
     @Override
     protected void init() {
         super.init();
+        this.mainBodyButtons.clear();
+        this.biliModalButtons.clear();
+
         this.panelLeft = (this.width - PANEL_W) / 2;
         this.panelTop = (this.height - PANEL_H) / 2;
 
         int x = panelLeft + 14;
         int y = panelTop + 28;
 
-        // 1. URL / Live Room / Local File Input Box + Load Button
+        // Row 1: URL / Live Room / Local File Input Box + Play Button (total inner width = 348)
         String prevText = this.sourceInput != null ? this.sourceInput.getValue() : this.state.rawInput();
-        this.sourceInput = new EditBox(this.font, x, y, 250, 20, Component.literal("视频/直播链接或本地文件"));
+        this.sourceInput = new EditBox(this.font, x, y, 266, 20, Component.literal("视频/直播链接或本地文件"));
         this.sourceInput.setMaxLength(2048);
         this.sourceInput.setHint(Component.literal("§8支持 B站/油管视频与直播间 / 直链 / local:文件名"));
         this.sourceInput.setValue(prevText);
@@ -95,121 +123,199 @@ public class CinemaControlScreen extends Screen {
             String src = this.sourceInput.getValue().trim();
             if (!src.isEmpty()) {
                 showingFilePicker = false;
+                showingBiliModal = false;
+                refreshButtonLabels();
                 PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.loadSource(screenPos, src));
             }
-        }).bounds(x + 256, y, 76, 20).build());
+        }).bounds(x + 272, y, 76, 20).build());
 
-        // 2. Local File Browser Toggle + Refresh
+        // Row 2: Local File Browser + Refresh + Quality Tier + Bilibili QR HD Login (348px)
         y += 25;
         this.browseFilesBtn = this.addRenderableWidget(Button.builder(Component.empty(), btn -> {
             this.showingFilePicker = !this.showingFilePicker;
+            if (this.showingFilePicker) {
+                this.showingBiliModal = false;
+            }
             refreshButtonLabels();
-        }).bounds(x, y, 250, 18).build());
+        }).bounds(x, y, 134, 18).build());
 
-        this.addRenderableWidget(Button.builder(Component.literal("刷新目录"), btn -> {
-            PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.requestLocalFiles(screenPos));
-        }).bounds(x + 256, y, 76, 18).build());
+        this.refreshFilesBtn = this.addRenderableWidget(Button.builder(Component.literal("刷新"), btn ->
+                PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.requestLocalFiles(screenPos))
+        ).bounds(x + 137, y, 36, 18).build());
+
+        this.qualityBtn = this.addRenderableWidget(Button.builder(Component.empty(), btn -> {
+            String nextTier = nextQualityTier(NeoCinemaConfig.CLIENT.preferredQuality.get());
+            NeoCinemaConfig.CLIENT.preferredQuality.set(nextTier);
+            NeoCinemaConfig.CLIENT.preferredQuality.save();
+            ClientCinemaManager.INSTANCE.reloadAllActiveStreams();
+            refreshButtonLabels();
+        }).bounds(x + 176, y, 74, 18).build());
+
+        this.biliModalToggleBtn = this.addRenderableWidget(Button.builder(Component.empty(), btn -> {
+            this.showingBiliModal = !this.showingBiliModal;
+            if (this.showingBiliModal) {
+                this.showingFilePicker = false;
+                var qs = ClientBiliAuthManager.getQrState();
+                if (!ClientBiliAuthManager.hasLocalLogin()
+                        && qs != ClientBiliAuthManager.QrState.WAITING_SCAN
+                        && qs != ClientBiliAuthManager.QrState.SCANNED_WAIT_CONFIRM
+                        && qs != ClientBiliAuthManager.QrState.LOADING_QR) {
+                    ClientBiliAuthManager.startNewQrLogin();
+                }
+            }
+            refreshButtonLabels();
+        }).bounds(x + 253, y, 95, 18).build());
 
         this.seekBarX = x;
-        this.seekBarY = panelTop + 95;
+        this.seekBarY = panelTop + 96;
         this.seekBarW = PANEL_W - 28;
 
-        // 3. Transport + Speed + Loop Controls Row (total width = 332px)
-        int transportY = panelTop + 114;
-        this.playPauseBtn = this.addRenderableWidget(Button.builder(Component.empty(), btn ->
+        // --- Main Body Controls (hidden when File Picker or Bilibili QR Modal is open) ---
+        int transportY = panelTop + 116;
+        this.playPauseBtn = addMainBtn(Button.builder(Component.empty(), btn ->
                 PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.togglePlayPause(screenPos))
-        ).bounds(x, transportY, 58, 20).build());
+        ).bounds(x, transportY, 62, 20).build());
 
-        this.addRenderableWidget(Button.builder(Component.literal("⏹停止"), btn ->
+        addMainBtn(Button.builder(Component.literal("⏹停止"), btn ->
                 PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.stop(screenPos))
-        ).bounds(x + 61, transportY, 44, 20).build());
+        ).bounds(x + 65, transportY, 46, 20).build());
 
-        this.stepBackBtn = this.addRenderableWidget(Button.builder(Component.literal("-15s"), btn -> {
+        this.stepBackBtn = addMainBtn(Button.builder(Component.literal("-15s"), btn -> {
             long cur = state.computePositionMs(ClientClockSync.estimatedServerTimeMs());
             PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.seek(screenPos, Math.max(0L, cur - 15_000L)));
-        }).bounds(x + 108, transportY, 36, 20).build());
+        }).bounds(x + 114, transportY, 38, 20).build());
 
-        this.stepFwdBtn = this.addRenderableWidget(Button.builder(Component.literal("+15s"), btn -> {
+        this.stepFwdBtn = addMainBtn(Button.builder(Component.literal("+15s"), btn -> {
             long cur = state.computePositionMs(ClientClockSync.estimatedServerTimeMs());
             PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.seek(screenPos, cur + 15_000L));
-        }).bounds(x + 147, transportY, 36, 20).build());
+        }).bounds(x + 155, transportY, 38, 20).build());
 
-        // Shown in place of -15s / +15s when watching a live broadcast!
-        this.liveResyncBtn = this.addRenderableWidget(Button.builder(Component.literal("🔄 追上实时"), btn ->
+        this.liveResyncBtn = addMainBtn(Button.builder(Component.literal("🔄 追上实时"), btn ->
                 PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.resyncLive(screenPos))
-        ).bounds(x + 108, transportY, 75, 20).build());
+        ).bounds(x + 114, transportY, 79, 20).build());
 
-        this.speedBtn = this.addRenderableWidget(Button.builder(Component.empty(), btn -> {
+        this.speedBtn = addMainBtn(Button.builder(Component.empty(), btn -> {
             if (!state.live()) {
                 float next = nextSpeedPreset(state.effectiveSpeed());
                 PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.setSpeed(screenPos, next));
             }
-        }).bounds(x + 186, transportY, 72, 20).build());
+        }).bounds(x + 196, transportY, 76, 20).build());
 
-        this.loopBtn = this.addRenderableWidget(Button.builder(Component.empty(), btn -> {
+        this.loopBtn = addMainBtn(Button.builder(Component.empty(), btn -> {
             if (!state.live()) {
                 PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.updateAudioLoop(
                         screenPos, state.volume(), state.audioRange(), !state.loop()));
             }
-        }).bounds(x + 261, transportY, 71, 20).build());
+        }).bounds(x + 275, transportY, 73, 20).build());
 
-        // 4. Screen Size & Aspect Controls Row
-        int geomY = panelTop + 150;
-        this.addRenderableWidget(Button.builder(Component.literal("宽 -"), btn ->
+        // Screen Size & Aspect Row
+        int geomY = panelTop + 152;
+        addMainBtn(Button.builder(Component.literal("宽 -"), btn ->
                 PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.updateScreen(
                         screenPos, Math.max(1, state.screenWidth() - 1), state.screenHeight(), state.keepAspectRatio()))
-        ).bounds(x, geomY, 36, 20).build());
+        ).bounds(x, geomY, 38, 20).build());
 
-        this.addRenderableWidget(Button.builder(Component.literal("宽 +"), btn ->
+        addMainBtn(Button.builder(Component.literal("宽 +"), btn ->
                 PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.updateScreen(
                         screenPos, state.screenWidth() + 1, state.screenHeight(), state.keepAspectRatio()))
-        ).bounds(x + 76, geomY, 36, 20).build());
+        ).bounds(x + 80, geomY, 38, 20).build());
 
-        this.addRenderableWidget(Button.builder(Component.literal("高 -"), btn ->
+        addMainBtn(Button.builder(Component.literal("高 -"), btn ->
                 PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.updateScreen(
                         screenPos, state.screenWidth(), Math.max(1, state.screenHeight() - 1), state.keepAspectRatio()))
-        ).bounds(x + 120, geomY, 36, 20).build());
+        ).bounds(x + 126, geomY, 38, 20).build());
 
-        this.addRenderableWidget(Button.builder(Component.literal("高 +"), btn ->
+        addMainBtn(Button.builder(Component.literal("高 +"), btn ->
                 PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.updateScreen(
                         screenPos, state.screenWidth(), state.screenHeight() + 1, state.keepAspectRatio()))
-        ).bounds(x + 196, geomY, 36, 20).build());
+        ).bounds(x + 206, geomY, 38, 20).build());
 
-        this.aspectBtn = this.addRenderableWidget(Button.builder(Component.empty(), btn ->
+        this.aspectBtn = addMainBtn(Button.builder(Component.empty(), btn ->
                 PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.updateScreen(
                         screenPos, state.screenWidth(), state.screenHeight(), !state.keepAspectRatio()))
-        ).bounds(x + 240, geomY, 92, 20).build());
+        ).bounds(x + 252, geomY, 96, 20).build());
 
-        // 5. Audio Volume & Range Controls Row
-        int audioY = panelTop + 184;
-        this.addRenderableWidget(Button.builder(Component.literal("音量 -"), btn ->
+        // Audio Volume & Range Row
+        int audioY = panelTop + 186;
+        addMainBtn(Button.builder(Component.literal("音量 -"), btn ->
                 PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.updateAudioLoop(
                         screenPos, Mth.clamp(Math.round((state.volume() - 0.1f) * 10f) / 10f, 0.0f, 2.0f), state.audioRange(), state.loop()))
         ).bounds(x, audioY, 44, 20).build());
 
-        this.addRenderableWidget(Button.builder(Component.literal("音量 +"), btn ->
+        addMainBtn(Button.builder(Component.literal("音量 +"), btn ->
                 PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.updateAudioLoop(
                         screenPos, Mth.clamp(Math.round((state.volume() + 0.1f) * 10f) / 10f, 0.0f, 2.0f), state.audioRange(), state.loop()))
-        ).bounds(x + 96, audioY, 44, 20).build());
+        ).bounds(x + 98, audioY, 44, 20).build());
 
-        this.addRenderableWidget(Button.builder(Component.literal("范围 -"), btn ->
+        addMainBtn(Button.builder(Component.literal("范围 -"), btn ->
                 PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.updateAudioLoop(
                         screenPos, state.volume(), Math.max(4, state.audioRange() - 4), state.loop()))
-        ).bounds(x + 154, audioY, 44, 20).build());
+        ).bounds(x + 156, audioY, 44, 20).build());
 
-        this.addRenderableWidget(Button.builder(Component.literal("范围 +"), btn ->
+        addMainBtn(Button.builder(Component.literal("范围 +"), btn ->
                 PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.updateAudioLoop(
                         screenPos, state.volume(), Math.min(128, state.audioRange() + 4), state.loop()))
-        ).bounds(x + 252, audioY, 44, 20).build());
+        ).bounds(x + 256, audioY, 44, 20).build());
 
-        this.addRenderableWidget(Button.builder(Component.literal("关闭"), btn -> onClose())
-                .bounds(x + 300, audioY, 32, 20).build());
+        addMainBtn(Button.builder(Component.literal("关闭"), btn -> onClose())
+                .bounds(x + 308, audioY, 40, 20).build());
+
+        // --- Bilibili QR Login & Server-Share Modal Controls ---
+        int rx = x + 140;
+        int my = panelTop + 148;
+        this.qrRefreshBtn = addBiliBtn(Button.builder(Component.literal("🔄 获取/刷新二维码"), btn -> {
+            ClientBiliAuthManager.startNewQrLogin();
+            refreshButtonLabels();
+        }).bounds(rx, my, 122, 20).build());
+
+        this.localLogoutBtn = addBiliBtn(Button.builder(Component.literal("退出本机"), btn -> {
+            ClientBiliAuthManager.logoutLocal();
+            refreshButtonLabels();
+        }).bounds(rx + 126, my, 76, 20).build());
+
+        this.serverShareToggleBtn = addBiliBtn(Button.builder(Component.empty(), btn -> {
+            if (ClientBiliAuthManager.isServerSharedActive()) {
+                // Turn OFF server-wide shared credential
+                PacketDistributor.sendToServer(new ModNetwork.UpdateSharedBiliCredentialPayload(false, "", "", ""));
+            } else if (ClientBiliAuthManager.hasLocalLogin()) {
+                // Turn ON server-wide shared credential using current scanned local account!
+                PacketDistributor.sendToServer(new ModNetwork.UpdateSharedBiliCredentialPayload(
+                        true,
+                        ClientBiliAuthManager.getLocalAccountName(),
+                        ClientBiliAuthManager.getLocalVipLabel(),
+                        ClientBiliAuthManager.getLocalCookie()
+                ));
+            }
+        }).bounds(rx, my + 24, 202, 20).build());
+
+        this.closeBiliModalBtn = addBiliBtn(Button.builder(Component.literal("← 返回放映控制台"), btn -> {
+            this.showingBiliModal = false;
+            refreshButtonLabels();
+        }).bounds(rx, my + 48, 202, 20).build());
 
         refreshButtonLabels();
     }
 
+    private Button addMainBtn(Button b) {
+        this.mainBodyButtons.add(b);
+        return this.addRenderableWidget(b);
+    }
+
+    private Button addBiliBtn(Button b) {
+        this.biliModalButtons.add(b);
+        return this.addRenderableWidget(b);
+    }
+
+    private static String nextQualityTier(String current) {
+        for (int i = 0; i < QUALITY_TIERS.length; i++) {
+            if (QUALITY_TIERS[i].equalsIgnoreCase(current)) {
+                return QUALITY_TIERS[(i + 1) % QUALITY_TIERS.length];
+            }
+        }
+        return "1080P";
+    }
+
     private static float nextSpeedPreset(float current) {
-        // Default progression starting from 1.0x: 1.0 -> 1.25 -> 1.5 -> 2.0 -> 0.5 -> 0.75 -> 1.0
         for (int i = 0; i < SPEED_PRESETS.length; i++) {
             if (Math.abs(current - SPEED_PRESETS[i]) < 0.04f) {
                 return SPEED_PRESETS[(i + 1) % SPEED_PRESETS.length];
@@ -226,30 +332,27 @@ public class CinemaControlScreen extends Screen {
     }
 
     private void refreshButtonLabels() {
-        boolean controlsVisible = !showingFilePicker;
-        for (var child : children()) {
-            if (child instanceof Button b && b != browseFilesBtn) {
-                if (b.getY() >= panelTop + 80) {
-                    b.visible = controlsVisible;
-                }
-            }
+        boolean mainVisible = !showingFilePicker && !showingBiliModal;
+        for (Button b : mainBodyButtons) {
+            b.visible = mainVisible;
+        }
+        for (Button b : biliModalButtons) {
+            b.visible = showingBiliModal;
         }
 
         if (playPauseBtn != null) {
-            playPauseBtn.visible = controlsVisible;
             playPauseBtn.setMessage(Component.literal(state.playing() ? "⏸暂停" : "▶播放"));
         }
         if (stepBackBtn != null) {
-            stepBackBtn.visible = controlsVisible && !state.live();
+            stepBackBtn.visible = mainVisible && !state.live();
         }
         if (stepFwdBtn != null) {
-            stepFwdBtn.visible = controlsVisible && !state.live();
+            stepFwdBtn.visible = mainVisible && !state.live();
         }
         if (liveResyncBtn != null) {
-            liveResyncBtn.visible = controlsVisible && state.live();
+            liveResyncBtn.visible = mainVisible && state.live();
         }
         if (speedBtn != null) {
-            speedBtn.visible = controlsVisible;
             speedBtn.active = !state.live();
             if (state.live()) {
                 speedBtn.setMessage(Component.literal("§7实时 1.0x"));
@@ -260,22 +363,50 @@ public class CinemaControlScreen extends Screen {
             }
         }
         if (loopBtn != null) {
-            loopBtn.visible = controlsVisible;
             loopBtn.active = !state.live();
             loopBtn.setMessage(Component.literal(state.live() ? "§c🔴 直播" : ("循环:" + (state.loop() ? "§a开" : "§7关"))));
         }
         if (aspectBtn != null) {
-            aspectBtn.visible = controlsVisible;
             aspectBtn.setMessage(Component.literal(state.keepAspectRatio() ? "比例: 保持原比" : "比例: 铺满幕布"));
         }
         if (browseFilesBtn != null) {
-            String arrow = showingFilePicker ? "▲ 收起服务端本地视频列表" : "▼ 浏览服务端本地视频 (" + localFiles.size() + " 个文件)";
+            String arrow = showingFilePicker ? "▲ 收起本地列表" : ("▼ 本地视频 (" + localFiles.size() + ")");
             browseFilesBtn.setMessage(Component.literal(arrow));
+        }
+        if (qualityBtn != null) {
+            String q = NeoCinemaConfig.CLIENT.preferredQuality.get();
+            String label = "4K".equalsIgnoreCase(q) ? "§d原画4K" : ("720P".equalsIgnoreCase(q) ? "§7720P" : "§b1080P");
+            qualityBtn.setMessage(Component.literal("画质:" + label));
+        }
+        if (biliModalToggleBtn != null) {
+            biliModalToggleBtn.setMessage(Component.literal(
+                    showingBiliModal ? "▲ 收起B站登录" : ClientBiliAuthManager.getShortBadgeText()
+            ));
+        }
+        if (localLogoutBtn != null) {
+            localLogoutBtn.active = ClientBiliAuthManager.hasLocalLogin();
+        }
+        if (serverShareToggleBtn != null) {
+            if (ClientBiliAuthManager.isServerSharedActive()) {
+                serverShareToggleBtn.active = true;
+                serverShareToggleBtn.setMessage(Component.literal("👑 全服共享高清: §a开启中 §7(点击关闭)"));
+            } else if (ClientBiliAuthManager.hasLocalLogin()) {
+                serverShareToggleBtn.active = true;
+                serverShareToggleBtn.setMessage(Component.literal("👑 全服共享高清: §7关闭 §e(点此共享本号)"));
+            } else {
+                serverShareToggleBtn.active = false;
+                serverShareToggleBtn.setMessage(Component.literal("👑 全服共享高清: §8请先在左侧扫码登录"));
+            }
         }
     }
 
     @Override
     public void render(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
+        if (showingBiliModal) {
+            ClientBiliAuthManager.pollQrIfNeeded();
+            refreshButtonLabels();
+        }
+
         this.renderBackground(g, mouseX, mouseY, partialTick);
 
         g.fill(panelLeft - 2, panelTop - 2, panelLeft + PANEL_W + 2, panelTop + PANEL_H + 2, 0xFF334455);
@@ -288,11 +419,77 @@ public class CinemaControlScreen extends Screen {
 
         super.render(g, mouseX, mouseY, partialTick);
 
-        if (showingFilePicker) {
+        if (showingBiliModal) {
+            renderBiliLoginModal(g);
+        } else if (showingFilePicker) {
             renderFilePickerOverlay(g, mouseX, mouseY);
         } else {
             renderPlaybackDetails(g, mouseX, mouseY);
         }
+    }
+
+    private void renderBiliLoginModal(GuiGraphics g) {
+        int boxX = panelLeft + 14;
+        int boxY = panelTop + 76;
+        int boxW = PANEL_W - 28;
+        int boxH = 154;
+
+        g.fill(boxX - 1, boxY - 1, boxX + boxW + 1, boxY + boxH + 1, 0xFF4477AA);
+        g.fill(boxX, boxY, boxX + boxW, boxY + boxH, 0xFA141923);
+
+        // Left QR Card (126 x 126 crisp white quiet-zone box)
+        int qrCardSize = 126;
+        int qrCardX = boxX + 6;
+        int qrCardY = boxY + 14;
+        g.fill(qrCardX - 1, qrCardY - 1, qrCardX + qrCardSize + 1, qrCardY + qrCardSize + 1, 0xFF2B3B4E);
+        g.fill(qrCardX, qrCardY, qrCardX + qrCardSize, qrCardY + qrCardSize, 0xFFFFFFFF);
+
+        boolean[][] matrix = ClientBiliAuthManager.getQrMatrix();
+        if (matrix != null && matrix.length > 0 && ClientBiliAuthManager.getQrState() != ClientBiliAuthManager.QrState.SUCCESS) {
+            int rows = matrix.length;
+            int cols = matrix[0].length;
+            int scale = Math.max(1, (qrCardSize - 8) / Math.max(rows, cols));
+            int drawW = cols * scale;
+            int drawH = rows * scale;
+            int startX = qrCardX + (qrCardSize - drawW) / 2;
+            int startY = qrCardY + (qrCardSize - drawH) / 2;
+
+            for (int r = 0; r < rows; r++) {
+                for (int c = 0; c < cols; c++) {
+                    if (matrix[r][c]) {
+                        g.fill(startX + c * scale, startY + r * scale,
+                                startX + (c + 1) * scale, startY + (r + 1) * scale, 0xFF000000);
+                    }
+                }
+            }
+        } else {
+            // Logged-in checkmark or loading hint inside QR card
+            g.fill(qrCardX + 2, qrCardY + 2, qrCardX + qrCardSize - 2, qrCardY + qrCardSize - 2, 0xFF1C2432);
+            if (ClientBiliAuthManager.hasLocalLogin()) {
+                g.drawCenteredString(this.font, "§a§l✔ 本机已登录", qrCardX + qrCardSize / 2, qrCardY + 46, 0xFFFFFF);
+                g.drawCenteredString(this.font, "§7已解锁 B站高清流", qrCardX + qrCardSize / 2, qrCardY + 64, 0xCCCCCC);
+            } else {
+                g.drawCenteredString(this.font, "§e正在准备二维码", qrCardX + qrCardSize / 2, qrCardY + 54, 0xFFFFFF);
+            }
+        }
+
+        // Right Status Info Column
+        int rx = boxX + 140;
+        int maxTextW = boxW - 146;
+        g.drawString(this.font, "§b§l📱 B站扫码解锁 1080P60 / 4K 超清", rx, boxY + 8, 0xFFFFFF, false);
+
+        String qrMsg = this.font.plainSubstrByWidth(ClientBiliAuthManager.getQrStatusMessage(), maxTextW);
+        g.drawString(this.font, qrMsg, rx, boxY + 23, 0xFFDD77, false);
+
+        String localInfo = ClientBiliAuthManager.hasLocalLogin()
+                ? ("§a● 本机: §f" + ClientBiliAuthManager.getLocalAccountName() + " §7[" + ClientBiliAuthManager.getLocalVipLabel() + "]")
+                : "§7○ 本机: 未登录 (默认游客低清)";
+        g.drawString(this.font, this.font.plainSubstrByWidth(localInfo, maxTextW), rx, boxY + 39, 0xFFFFFF, false);
+
+        String sharedInfo = ClientBiliAuthManager.isServerSharedActive()
+                ? ("§b● 全服共享: §a生效中 §7(" + ClientBiliAuthManager.getServerSharedAccountName() + ")")
+                : "§7○ 全服共享: 未开启 (OP扫码后可一键开启)";
+        g.drawString(this.font, this.font.plainSubstrByWidth(sharedInfo, maxTextW), rx, boxY + 53, 0xFFFFFF, false);
     }
 
     private void renderPlaybackDetails(GuiGraphics g, int mouseX, int mouseY) {
@@ -317,14 +514,13 @@ public class CinemaControlScreen extends Screen {
                 statusColor = state.playing() ? 0x77FF99 : 0xFFCC66;
             }
         } else {
-            statusLine = "当前空闲 — 支持 B站/油管点播与直播间、直链及本地文件";
+            statusLine = "当前空闲 — 支持 B站1080P60/4K、直播间、直链及本地文件";
             statusColor = 0x8899AA;
         }
         String clippedStatus = this.font.plainSubstrByWidth(statusLine, PANEL_W - 28);
-        g.drawString(this.font, clippedStatus, x, panelTop + 78, statusColor, false);
+        g.drawString(this.font, clippedStatus, x, panelTop + 79, statusColor, false);
 
         if (state.live()) {
-            // Live Broadcast status bar
             g.fill(seekBarX, seekBarY, seekBarX + seekBarW, seekBarY + SEEK_BAR_H, state.playing() ? 0xFF7A1C24 : 0xFF3A2E28);
             String liveText = state.playing() ? "🔴 LIVE 实时直播流同步播放中" : "⏸ LIVE 直播已暂停（点“追上实时”恢复最新画面）";
             g.drawCenteredString(this.font, liveText, seekBarX + seekBarW / 2, seekBarY + 1, 0xFFFFFF);
@@ -346,22 +542,22 @@ public class CinemaControlScreen extends Screen {
                 long hoverMs = Math.round(durMs * hoverRatio);
                 g.fill(mouseX - 1, seekBarY - 1, mouseX + 1, seekBarY + SEEK_BAR_H + 1, 0xFFFFFFFF);
                 String tip = "点击同步跳转至 " + CinemaCommand.formatTime(hoverMs);
-                g.drawString(this.font, tip, seekBarX + seekBarW - this.font.width(tip), panelTop + 78, 0x66DDFF, false);
+                g.drawString(this.font, tip, seekBarX + seekBarW - this.font.width(tip), panelTop + 79, 0x66DDFF, false);
             }
 
             String timeText = CinemaCommand.formatTime(curMs) + " / " + (durMs > 0L ? CinemaCommand.formatTime(durMs) : "未知时长");
             g.drawCenteredString(this.font, timeText, seekBarX + seekBarW / 2, seekBarY + 1, 0xFFFFFF);
         }
 
-        int geomY = panelTop + 156;
-        g.drawCenteredString(this.font, state.screenWidth() + "格", x + 56, geomY, 0xFFFFFF);
-        g.drawCenteredString(this.font, state.screenHeight() + "格", x + 176, geomY, 0xFFFFFF);
+        int geomY = panelTop + 158;
+        g.drawCenteredString(this.font, state.screenWidth() + "格", x + 59, geomY, 0xFFFFFF);
+        g.drawCenteredString(this.font, state.screenHeight() + "格", x + 185, geomY, 0xFFFFFF);
 
-        int audioY = panelTop + 190;
-        g.drawCenteredString(this.font, Math.round(state.volume() * 100) + "%", x + 70, audioY, 0xFFFFFF);
-        g.drawCenteredString(this.font, state.audioRange() + "格", x + 225, audioY, 0xFFFFFF);
+        int audioY = panelTop + 192;
+        g.drawCenteredString(this.font, Math.round(state.volume() * 100) + "%", x + 71, audioY, 0xFFFFFF);
+        g.drawCenteredString(this.font, state.audioRange() + "格", x + 228, audioY, 0xFFFFFF);
 
-        g.drawString(this.font, "§8提示: 右键倍速按钮可一键恢复 1.0x 原速 · 进度与倍速对全服观众实时同步", x, panelTop + 216, 0x888888, false);
+        g.drawString(this.font, "§8提示: 点右上“📱B站扫码超清”可解锁 1080P60/4K 并支持服主一键共享全服高清", x, panelTop + 220, 0x888888, false);
     }
 
     private void renderFilePickerOverlay(GuiGraphics g, int mouseX, int mouseY) {
@@ -376,7 +572,7 @@ public class CinemaControlScreen extends Screen {
 
         if (localFiles.isEmpty()) {
             g.drawCenteredString(this.font, "§e服务端 cinema_videos 目录暂无视频文件", listX + listW / 2, listY + 46, 0xFFFFFF);
-            g.drawCenteredString(this.font, "§7将 .mp4 / .mkv / .webm 放入服务端 cinema_videos 文件夹后点“刷新目录”",
+            g.drawCenteredString(this.font, "§7将 .mp4 / .mkv / .webm 放入服务端 cinema_videos 文件夹后点“刷新”",
                     listX + listW / 2, listY + 64, 0xAAAAAA);
             return;
         }
@@ -405,7 +601,6 @@ public class CinemaControlScreen extends Screen {
 
     @Override
     public boolean mouseClicked(double mouseX, double mouseY, int button) {
-        // Right-clicking the speed button resets playback speed directly back to 1.0x!
         if (button == 1 && speedBtn != null && speedBtn.visible && speedBtn.active && speedBtn.isMouseOver(mouseX, mouseY)) {
             PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.setSpeed(screenPos, 1.0f));
             return true;
@@ -429,7 +624,7 @@ public class CinemaControlScreen extends Screen {
                         return true;
                     }
                 }
-            } else if (!state.live() && state.durationMs() > 0L
+            } else if (!showingBiliModal && !state.live() && state.durationMs() > 0L
                     && mouseX >= seekBarX && mouseX <= seekBarX + seekBarW
                     && mouseY >= seekBarY - 2 && mouseY <= seekBarY + SEEK_BAR_H + 2) {
                 float ratio = Mth.clamp((float) (mouseX - seekBarX) / (float) seekBarW, 0.0f, 1.0f);

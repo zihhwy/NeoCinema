@@ -5,6 +5,7 @@ import com.neocinema.block.CinemaScreenBlock;
 import com.neocinema.block.CinemaScreenBlockEntity;
 import com.neocinema.client.gui.CinemaControlScreen;
 import com.neocinema.client.render.CinemaScreenRenderer;
+import com.neocinema.client.video.ClientBiliAuthManager;
 import com.neocinema.client.video.ScreenVideoPlayer;
 import com.neocinema.network.ClientPacketHandler;
 import com.neocinema.network.ModNetwork;
@@ -60,6 +61,12 @@ public final class ClientCinemaManager implements ClientPacketHandler {
         activePlayers.clear();
     }
 
+    public void reloadAllActiveStreams() {
+        for (ScreenVideoPlayer player : activePlayers.values()) {
+            player.requestForceReload();
+        }
+    }
+
     @Override
     public void onStateSync(BlockPos pos, CinemaPlaybackState state, long serverNowMs) {
         Minecraft mc = Minecraft.getInstance();
@@ -85,6 +92,15 @@ public final class ClientCinemaManager implements ClientPacketHandler {
         Minecraft mc = Minecraft.getInstance();
         if (mc.screen instanceof CinemaControlScreen gui && gui.getScreenPos().equals(pos)) {
             gui.onLocalFilesUpdated(localFiles);
+        }
+    }
+
+    @Override
+    public void onSharedBiliSync(boolean active, String accountName, String vipLabel, String cookie) {
+        ClientBiliAuthManager.onServerSharedSync(active, accountName, vipLabel, cookie);
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.screen instanceof CinemaControlScreen gui) {
+            gui.onAuthUpdated();
         }
     }
 
@@ -137,6 +153,7 @@ public final class ClientCinemaManager implements ClientPacketHandler {
         @SubscribeEvent
         public static void onClientSetup(FMLClientSetupEvent event) {
             ModNetwork.setClientHandler(INSTANCE);
+            event.enqueueWork(ClientBiliAuthManager::loadLocalFromDisk);
         }
 
         @SubscribeEvent
@@ -163,6 +180,7 @@ public final class ClientCinemaManager implements ClientPacketHandler {
         public static void onPlayerLogout(ClientPlayerNetworkEvent.LoggingOut event) {
             INSTANCE.disposeAll();
             ClientClockSync.reset();
+            ClientBiliAuthManager.clearServerSharedOnLogout();
         }
 
         @SubscribeEvent

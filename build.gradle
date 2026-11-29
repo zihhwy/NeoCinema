@@ -33,6 +33,16 @@ dependencies {
     // Primary zero-VLC-install client backend: WATERMeDIA 3.0 API (optional at runtime via ModList check)
     compileOnly "maven.modrinth:watermedia:qvK4FaDU"
 
+    // Lightweight pure-Java QR code generator for in-game Bilibili login
+    implementation "com.google.zxing:core:3.5.3"
+    jarJar("com.google.zxing:core:3.5.3") {
+        transitive = false
+        version {
+            strictly '[3.5.0,4.0.0)'
+            prefer '3.5.3'
+        }
+    }
+
     // Fallback VLCJ backend
     implementation("uk.co.caprica:vlcj:4.8.3") {
         exclude group: 'net.java.dev.jna'
