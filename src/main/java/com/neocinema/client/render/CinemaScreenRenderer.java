@@ -7,10 +7,9 @@ import com.neocinema.block.CinemaScreenBlock;
 import com.neocinema.block.CinemaScreenBlockEntity;
 import com.neocinema.client.ClientCinemaManager;
 import com.neocinema.client.video.ScreenVideoPlayer;
-import com.neocinema.client.video.VlcRuntimeManager;
+import com.neocinema.client.video.WaterMedia3Backend;
 import com.neocinema.config.NeoCinemaConfig;
 import com.neocinema.sync.CinemaPlaybackState;
-import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.renderer.LightTexture;
 import net.minecraft.client.renderer.MultiBufferSource;
@@ -23,6 +22,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
+import net.neoforged.fml.ModList;
 import org.joml.Matrix4f;
 
 /**
@@ -40,6 +40,9 @@ public class CinemaScreenRenderer implements BlockEntityRenderer<CinemaScreenBlo
     @Override
     public void render(CinemaScreenBlockEntity blockEntity, float partialTick, PoseStack poseStack,
                        MultiBufferSource bufferSource, int packedLight, int packedOverlay) {
+        if (ModList.get().isLoaded("watermedia")) {
+            WaterMedia3Backend.recordRenderThread(Thread.currentThread());
+        }
         CinemaPlaybackState state = blockEntity.getSnapshot();
         BlockState blockState = blockEntity.getBlockState();
         Direction facing = blockState.hasProperty(CinemaScreenBlock.FACING)
@@ -133,9 +136,9 @@ public class CinemaScreenRenderer implements BlockEntityRenderer<CinemaScreenBlo
                 line1 = "⚠ 播放失败";
                 line2 = state.errorMessage();
                 color1 = 0xFF6666;
-            } else if (state.hasPlayableStream() && !VlcRuntimeManager.isAvailable()) {
-                line1 = "⚠ 未检测到 64位 VLC 播放器或 WATERMeDIA";
-                line2 = "请在电脑安装 VLC Media Player 后重启游戏即可同步观看";
+            } else if (state.hasPlayableStream() && !ScreenVideoPlayer.isAnyBackendAvailable()) {
+                line1 = "⚠ 缺少客户端视频解码前置模组";
+                line2 = "请在客户端 mods 放入 WATERMeDIA 与 WATERMeDIA: Binaries（无需安装 VLC）";
                 color1 = 0xFF8844;
             } else if (videoPlayer != null && videoPlayer.isSuspendedByDistance()) {
                 line1 = "距离过远已暂停解码";

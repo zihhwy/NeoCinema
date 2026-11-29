@@ -18,6 +18,7 @@ import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.phys.Vec3;
+import net.neoforged.fml.ModList;
 import net.neoforged.neoforge.network.PacketDistributor;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.system.MemoryUtil;
@@ -42,43 +43,46 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Per-screen LibVLC video decoder, OpenGL DynamicTexture uploader, PLL playback rate synchronizer,
- * and 3D spatial distance-attenuated audio controller.
+ * Dual-backend per-screen video player, PLL playback rate synchronizer, and 3D spatial audio controller:
+ * - Primary backend (Zero VLC install): WATERMeDIA 3.0 + WATERMeDIA: Binaries (FFmpeg + GLEngine + ALEngine)
+ * - Fallback backend: System LibVLC via VLCJ
  */
 public final class ScreenVideoPlayer {
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final int MAX_VIDEO_WIDTH = 1920;
     private static final int MAX_VIDEO_HEIGHT = 1080;
 
-    // Dedicated off-thread executor for blocking VLC start/stop/release calls so MC client FPS never stutters
     private static final ExecutorService MEDIA_CONTROL_EXECUTOR = Executors.newSingleThreadExecutor(
             r -> {
-                Thread t = new Thread(r, "neocinema-vlc-ctl");
+                Thread t = new Thread(r, "neocinema-media-ctl");
                 t.setDaemon(true);
                 return t;
             }
     );
 
     private final BlockPos pos;
-    private EmbeddedMediaPlayer mediaPlayer;
 
+    // Primary backend: WATERMeDIA 3.0 (used automatically whenever "watermedia" mod is loaded)
+    private WaterMedia3Backend.Instance wm3Instance;
+
+    // Fallback backend: LibVLC
+    private EmbeddedMediaPlayer vlcPlayer;
     private final Object bufferLock = new Object();
     private ByteBuffer frontBuffer;
     private ByteBuffer backBuffer;
     private int bufferWidth = 0;
     private int bufferHeight = 0;
     private final AtomicBoolean frameDirty = new AtomicBoolean(false);
-
     private DynamicTexture dynamicTexture;
-    private ResourceLocation textureLocation;
+    private ResourceLocation vlcTextureLocation;
     private int textureWidth = 0;
     private int textureHeight = 0;
 
     private String loadedEffectiveUrl = "";
     private String loadedAudioSlaveUrl = "";
-    private volatile boolean mediaOpened = false;
-    private volatile boolean playbackError = false;
-    private volatile boolean reportedDuration = false;
+    private volatile boolean vlcMediaOpened = false;
+    private volatile boolean vlcPlaybackError = false;
+    private volatile boolean vlcReportedDuration = false;
     private long mediaStartWallMs = 0L;
     private long lastHardSeekWallMs = 0L;
     private float currentRate = 1.0f;
@@ -90,8 +94,179 @@ public final class ScreenVideoPlayer {
         this.pos = pos.immutable();
     }
 
-    private void ensurePlayerCreated() {
-        if (disposed || mediaPlayer != null) {
+    public static boolean isWaterMedia3Available() {
+        return ModList.get().isLoaded("watermedia") && WaterMedia3Backend.isReady();
+    }
+
+    public static boolean isAnyBackendAvailable() {
+        return isWaterMedia3Available() || VlcRuntimeManager.isAvailable();
+    }
+
+    public void tick(CinemaPlaybackState state, Direction facing) {
+        if (disposed || !NeoCinemaConfig.CLIENT.enableRendering.get()) {
+            return;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        Player player = mc.player;
+        if (player == null) {
+            return;
+        }
+
+        double distToScreen = computeDistanceToScreen(player.getEyePosition(), facing, state.screenWidth(), state.screenHeight());
+        int maxDist = NeoCinemaConfig.CLIENT.maxDecodeDistance.get();
+        if (distToScreen > maxDist) {
+            if (!suspendedByDistance && !loadedEffectiveUrl.isEmpty()) {
+                suspendedByDistance = true;
+                stopInternalAsync();
+            }
+            return;
+        }
+        if (suspendedByDistance) {
+            suspendedByDistance = false;
+            loadedEffectiveUrl = "";
+        }
+
+        if (!state.hasPlayableStream()) {
+            if (!loadedEffectiveUrl.isEmpty()) {
+                loadedEffectiveUrl = "";
+                loadedAudioSlaveUrl = "";
+                stopInternalAsync();
+            }
+            return;
+        }
+
+        String effectiveUrl = resolveClientUrl(state.streamUrl());
+        if (effectiveUrl.isBlank()) {
+            return;
+        }
+
+        int spatialVolPercent = computeSpatialVolumePercent(state, distToScreen);
+
+        // --- Backend 1: Native WATERMeDIA 3.0 (No VLC required!) ---
+        if (isWaterMedia3Available()) {
+            if (wm3Instance == null) {
+                wm3Instance = new WaterMedia3Backend.Instance(pos, MEDIA_CONTROL_EXECUTOR);
+            }
+            if (!effectiveUrl.equals(loadedEffectiveUrl)) {
+                loadedEffectiveUrl = effectiveUrl;
+                loadedAudioSlaveUrl = state.audioSlaveUrl();
+                long initialTargetMs = state.computePositionMs(ClientClockSync.estimatedServerTimeMs());
+                wm3Instance.openAsync(effectiveUrl, state, initialTargetMs);
+                return;
+            }
+            wm3Instance.tickSyncAndAudio(state, Math.min(100, spatialVolPercent));
+            return;
+        }
+
+        // --- Backend 2: Fallback VLCJ ---
+        if (!VlcRuntimeManager.isAvailable()) {
+            return;
+        }
+
+        if (!effectiveUrl.equals(loadedEffectiveUrl) || !state.audioSlaveUrl().equals(loadedAudioSlaveUrl)) {
+            loadedEffectiveUrl = effectiveUrl;
+            loadedAudioSlaveUrl = state.audioSlaveUrl();
+            vlcReportedDuration = false;
+            vlcPlaybackError = false;
+            vlcMediaOpened = false;
+            currentRate = 1.0f;
+            lastAppliedVolume = -1;
+
+            long initialTargetMs = state.computePositionMs(ClientClockSync.estimatedServerTimeMs());
+            startVlcStreamAsync(effectiveUrl, state, initialTargetMs);
+            return;
+        }
+
+        EmbeddedMediaPlayer mp = this.vlcPlayer;
+        if (mp == null) {
+            return;
+        }
+
+        updateVlcVolume(spatialVolPercent);
+
+        if (!vlcMediaOpened) {
+            return;
+        }
+
+        long lengthMs = mp.status().length();
+        if (!vlcReportedDuration && lengthMs > 0L && state.durationMs() <= 0L) {
+            vlcReportedDuration = true;
+            PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.reportDuration(pos, lengthMs));
+        }
+
+        long nowWall = System.currentTimeMillis();
+        long targetMs = state.computePositionMs(ClientClockSync.estimatedServerTimeMs());
+        boolean vlcIsPlaying = mp.status().isPlaying();
+
+        if (!state.playing()) {
+            if (vlcIsPlaying) {
+                MEDIA_CONTROL_EXECUTOR.execute(() -> {
+                    if (!disposed && vlcPlayer != null) {
+                        vlcPlayer.controls().setPause(true);
+                        if (Math.abs(vlcPlayer.status().time() - targetMs) > 250L) {
+                            vlcPlayer.controls().setTime(targetMs);
+                        }
+                    }
+                });
+            } else if (nowWall - lastHardSeekWallMs > 1500L && Math.abs(mp.status().time() - targetMs) > 400L) {
+                lastHardSeekWallMs = nowWall;
+                MEDIA_CONTROL_EXECUTOR.execute(() -> {
+                    if (!disposed && vlcPlayer != null) {
+                        vlcPlayer.controls().setTime(targetMs);
+                    }
+                });
+            }
+            return;
+        }
+
+        if (!vlcIsPlaying && nowWall - mediaStartWallMs > 1500L && !vlcPlaybackError) {
+            MEDIA_CONTROL_EXECUTOR.execute(() -> {
+                if (!disposed && vlcPlayer != null) {
+                    if (state.loop()) {
+                        vlcPlayer.controls().play();
+                        vlcPlayer.controls().setTime(targetMs);
+                    } else if (lengthMs <= 0L || targetMs < lengthMs - 800L) {
+                        vlcPlayer.controls().play();
+                    }
+                }
+            });
+            return;
+        }
+
+        if (nowWall - mediaStartWallMs < 1500L) {
+            return;
+        }
+
+        long actualMs = mp.status().time();
+        if (actualMs < 0L) {
+            return;
+        }
+
+        long driftMs = actualMs - targetMs;
+        int softThreshold = NeoCinemaConfig.CLIENT.softSyncDriftMs.get();
+        int hardThreshold = NeoCinemaConfig.CLIENT.hardSeekDriftMs.get();
+
+        if (Math.abs(driftMs) > hardThreshold) {
+            if (nowWall - lastHardSeekWallMs >= 2500L) {
+                lastHardSeekWallMs = nowWall;
+                setVlcPlaybackRateIfNeeded(1.0f);
+                MEDIA_CONTROL_EXECUTOR.execute(() -> {
+                    if (!disposed && vlcPlayer != null && vlcPlayer.status().isSeekable()) {
+                        vlcPlayer.controls().setTime(targetMs);
+                    }
+                });
+            }
+        } else if (driftMs < -softThreshold) {
+            setVlcPlaybackRateIfNeeded(1.05f);
+        } else if (driftMs > softThreshold) {
+            setVlcPlaybackRateIfNeeded(0.95f);
+        } else {
+            setVlcPlaybackRateIfNeeded(1.0f);
+        }
+    }
+
+    private void ensureVlcCreated() {
+        if (disposed || vlcPlayer != null) {
             return;
         }
         MediaPlayerFactory factory = VlcRuntimeManager.getFactory();
@@ -109,197 +284,42 @@ public final class ScreenVideoPlayer {
         player.events().addMediaPlayerEventListener(new MediaPlayerEventAdapter() {
             @Override
             public void error(MediaPlayer mp) {
-                playbackError = true;
+                vlcPlaybackError = true;
                 LOGGER.warn("[NeoCinema] VLC playback error at {} for URL {}", pos, loadedEffectiveUrl);
             }
 
             @Override
             public void playing(MediaPlayer mp) {
-                mediaOpened = true;
-                playbackError = false;
+                vlcMediaOpened = true;
+                vlcPlaybackError = false;
             }
         });
-        this.mediaPlayer = player;
+        this.vlcPlayer = player;
     }
 
-    public void tick(CinemaPlaybackState state, Direction facing) {
-        if (disposed || !NeoCinemaConfig.CLIENT.enableRendering.get()) {
-            return;
-        }
-        Minecraft mc = Minecraft.getInstance();
-        Player player = mc.player;
-        if (player == null) {
-            return;
-        }
-
-        // Check max decode distance to save CPU/GPU when player walks far away from the cinema
-        double distToScreen = computeDistanceToScreen(player.getEyePosition(), facing, state.screenWidth(), state.screenHeight());
-        int maxDist = NeoCinemaConfig.CLIENT.maxDecodeDistance.get();
-        if (distToScreen > maxDist) {
-            if (!suspendedByDistance && !loadedEffectiveUrl.isEmpty()) {
-                suspendedByDistance = true;
-                stopInternalAsync();
-            }
-            return;
-        }
-        if (suspendedByDistance) {
-            suspendedByDistance = false;
-            loadedEffectiveUrl = ""; // Trigger clean reload synced to current server timestamp!
-        }
-
-        if (!state.hasPlayableStream()) {
-            if (!loadedEffectiveUrl.isEmpty()) {
-                loadedEffectiveUrl = "";
-                loadedAudioSlaveUrl = "";
-                stopInternalAsync();
-            }
-            return;
-        }
-
-        if (!VlcRuntimeManager.isAvailable()) {
-            return;
-        }
-
-        String effectiveUrl = resolveClientUrl(state.streamUrl());
-        if (effectiveUrl.isBlank()) {
-            return;
-        }
-
-        // Load or switch stream if URL changed
-        if (!effectiveUrl.equals(loadedEffectiveUrl) || !state.audioSlaveUrl().equals(loadedAudioSlaveUrl)) {
-            loadedEffectiveUrl = effectiveUrl;
-            loadedAudioSlaveUrl = state.audioSlaveUrl();
-            reportedDuration = false;
-            playbackError = false;
-            mediaOpened = false;
-            currentRate = 1.0f;
-            lastAppliedVolume = -1;
-
-            long initialTargetMs = state.computePositionMs(ClientClockSync.estimatedServerTimeMs());
-            startStreamAsync(effectiveUrl, state, initialTargetMs);
-            return;
-        }
-
-        EmbeddedMediaPlayer mp = this.mediaPlayer;
-        if (mp == null) {
-            return;
-        }
-
-        // Update 3D spatial audio volume every tick
-        updateSpatialVolume(mp, state, distToScreen);
-
-        if (!mediaOpened) {
-            return;
-        }
-
-        // Report video duration to server once known (for local MP4s / direct links without yt-dlp metadata)
-        long lengthMs = mp.status().length();
-        if (!reportedDuration && lengthMs > 0L && state.durationMs() <= 0L) {
-            reportedDuration = true;
-            PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.reportDuration(pos, lengthMs));
-        }
-
-        long nowWall = System.currentTimeMillis();
-        long targetMs = state.computePositionMs(ClientClockSync.estimatedServerTimeMs());
-        boolean vlcIsPlaying = mp.status().isPlaying();
-
-        if (!state.playing()) {
-            if (vlcIsPlaying) {
-                MEDIA_CONTROL_EXECUTOR.execute(() -> {
-                    if (!disposed && mediaPlayer != null) {
-                        mediaPlayer.controls().setPause(true);
-                        if (Math.abs(mediaPlayer.status().time() - targetMs) > 250L) {
-                            mediaPlayer.controls().setTime(targetMs);
-                        }
-                    }
-                });
-            } else if (nowWall - lastHardSeekWallMs > 1500L && Math.abs(mp.status().time() - targetMs) > 400L) {
-                lastHardSeekWallMs = nowWall;
-                MEDIA_CONTROL_EXECUTOR.execute(() -> {
-                    if (!disposed && mediaPlayer != null) {
-                        mediaPlayer.controls().setTime(targetMs);
-                    }
-                });
-            }
-            return;
-        }
-
-        // State IS playing: ensure VLC is unpaused and tightly synchronized!
-        if (!vlcIsPlaying && nowWall - mediaStartWallMs > 1500L && !playbackError) {
-            MEDIA_CONTROL_EXECUTOR.execute(() -> {
-                if (!disposed && mediaPlayer != null) {
-                    // Handle loop restart if VLC reached end-of-stream slightly before next cycle
-                    if (state.loop()) {
-                        mediaPlayer.controls().play();
-                        mediaPlayer.controls().setTime(targetMs);
-                    } else if (lengthMs <= 0L || targetMs < lengthMs - 800L) {
-                        mediaPlayer.controls().play();
-                    }
-                }
-            });
-            return;
-        }
-
-        // Allow 1.5s initial buffering grace period before drift controller engages
-        if (nowWall - mediaStartWallMs < 1500L) {
-            return;
-        }
-
-        long actualMs = mp.status().time();
-        if (actualMs < 0L) {
-            return;
-        }
-
-        long driftMs = actualMs - targetMs; // >0 means client is ahead, <0 means client is behind
-        int softThreshold = NeoCinemaConfig.CLIENT.softSyncDriftMs.get();
-        int hardThreshold = NeoCinemaConfig.CLIENT.hardSeekDriftMs.get();
-
-        if (Math.abs(driftMs) > hardThreshold) {
-            if (nowWall - lastHardSeekWallMs >= 2500L) {
-                lastHardSeekWallMs = nowWall;
-                setPlaybackRateIfNeeded(1.0f);
-                MEDIA_CONTROL_EXECUTOR.execute(() -> {
-                    if (!disposed && mediaPlayer != null && mediaPlayer.status().isSeekable()) {
-                        mediaPlayer.controls().setTime(targetMs);
-                    }
-                });
-            }
-        } else if (driftMs < -softThreshold) {
-            // Client is slightly behind server -> gently accelerate (1.05x) to catch up seamlessly without audio pop
-            setPlaybackRateIfNeeded(1.05f);
-        } else if (driftMs > softThreshold) {
-            // Client is slightly ahead of server -> gently decelerate (0.95x) to align seamlessly
-            setPlaybackRateIfNeeded(0.95f);
-        } else {
-            // Locked within ±120ms across all players!
-            setPlaybackRateIfNeeded(1.0f);
-        }
-    }
-
-    private void setPlaybackRateIfNeeded(float desiredRate) {
+    private void setVlcPlaybackRateIfNeeded(float desiredRate) {
         if (Math.abs(this.currentRate - desiredRate) > 0.005f) {
             this.currentRate = desiredRate;
             MEDIA_CONTROL_EXECUTOR.execute(() -> {
-                if (!disposed && mediaPlayer != null) {
-                    mediaPlayer.controls().setRate(desiredRate);
+                if (!disposed && vlcPlayer != null) {
+                    vlcPlayer.controls().setRate(desiredRate);
                 }
             });
         }
     }
 
-    private void startStreamAsync(String effectiveUrl, CinemaPlaybackState state, long startPosMs) {
+    private void startVlcStreamAsync(String effectiveUrl, CinemaPlaybackState state, long startPosMs) {
         this.mediaStartWallMs = System.currentTimeMillis();
         this.lastHardSeekWallMs = this.mediaStartWallMs;
         MEDIA_CONTROL_EXECUTOR.execute(() -> {
             if (disposed) return;
-            ensurePlayerCreated();
-            if (mediaPlayer == null) return;
+            ensureVlcCreated();
+            if (vlcPlayer == null) return;
 
             List<String> options = new ArrayList<>();
             int caching = NeoCinemaConfig.CLIENT.networkCachingMs.get();
             options.add(":network-caching=" + caching);
             if (startPosMs > 500L) {
-                // VLC :start-time takes seconds (supports decimals)
                 options.add(String.format(java.util.Locale.ROOT, ":start-time=%.2f", startPosMs / 1000.0D));
             }
             if (!state.audioSlaveUrl().isBlank()) {
@@ -316,25 +336,31 @@ public final class ScreenVideoPlayer {
             }
 
             if (state.playing()) {
-                mediaPlayer.media().play(effectiveUrl, options.toArray(String[]::new));
+                vlcPlayer.media().play(effectiveUrl, options.toArray(String[]::new));
             } else {
-                mediaPlayer.media().startPaused(effectiveUrl, options.toArray(String[]::new));
+                vlcPlayer.media().startPaused(effectiveUrl, options.toArray(String[]::new));
             }
         });
     }
 
     private void stopInternalAsync() {
+        if (wm3Instance != null) {
+            wm3Instance.closeCurrentAsync();
+        }
         MEDIA_CONTROL_EXECUTOR.execute(() -> {
-            if (mediaPlayer != null) {
+            if (vlcPlayer != null) {
                 try {
-                    mediaPlayer.controls().stop();
+                    vlcPlayer.controls().stop();
                 } catch (Exception ignored) {
                 }
             }
         });
     }
 
-    private void updateSpatialVolume(EmbeddedMediaPlayer mp, CinemaPlaybackState state, double distance) {
+    private static int computeSpatialVolumePercent(CinemaPlaybackState state, double distance) {
+        if (!state.playing()) {
+            return 0;
+        }
         Minecraft mc = Minecraft.getInstance();
         float range = Math.max(4.0f, state.audioRange());
         float attenuation;
@@ -351,39 +377,37 @@ public final class ScreenVideoPlayer {
         float mcRecords = mc.options.getSoundSourceVolume(SoundSource.RECORDS);
         float clientMult = NeoCinemaConfig.CLIENT.clientVolumeMultiplier.get().floatValue();
 
-        int vlcVol = state.playing()
-                ? Math.round(Mth.clamp(state.volume() * clientMult * mcMaster * mcRecords * attenuation, 0.0f, 1.5f) * 100.0f)
-                : 0;
+        return Math.round(Mth.clamp(state.volume() * clientMult * mcMaster * mcRecords * attenuation, 0.0f, 1.5f) * 100.0f);
+    }
 
+    private void updateVlcVolume(int vlcVol) {
         if (Math.abs(vlcVol - lastAppliedVolume) >= 2 || (vlcVol == 0 && lastAppliedVolume != 0)) {
             lastAppliedVolume = vlcVol;
-            final int targetVol = vlcVol;
             MEDIA_CONTROL_EXECUTOR.execute(() -> {
-                if (!disposed && mediaPlayer != null) {
-                    mediaPlayer.audio().setVolume(targetVol);
+                if (!disposed && vlcPlayer != null) {
+                    vlcPlayer.audio().setVolume(vlcVol);
                 }
             });
         }
     }
 
-    /**
-     * Uploads any newly decoded video frame to the GPU DynamicTexture on the Render Thread
-     * using zero-loop DMA glTexSubImage2D, and returns the bound ResourceLocation.
-     */
     public ResourceLocation uploadAndGetTexture() {
         if (disposed) {
             return null;
         }
+        if (wm3Instance != null) {
+            return wm3Instance.updateAndGetTextureOnRenderThread();
+        }
         synchronized (bufferLock) {
             if (bufferWidth <= 0 || bufferHeight <= 0 || frontBuffer == null) {
-                return textureLocation;
+                return vlcTextureLocation;
             }
             if (dynamicTexture == null || textureWidth != bufferWidth || textureHeight != bufferHeight) {
-                releaseTextureOnRenderThread();
+                releaseVlcTextureOnRenderThread();
                 textureWidth = bufferWidth;
                 textureHeight = bufferHeight;
                 dynamicTexture = new DynamicTexture(textureWidth, textureHeight, false);
-                textureLocation = Minecraft.getInstance().getTextureManager().register(
+                vlcTextureLocation = Minecraft.getInstance().getTextureManager().register(
                         "neocinema_screen_" + pos.getX() + "_" + pos.getY() + "_" + pos.getZ(),
                         dynamicTexture
                 );
@@ -410,19 +434,28 @@ public final class ScreenVideoPlayer {
                 );
             }
         }
-        return textureLocation;
+        return vlcTextureLocation;
     }
 
     public int getVideoWidth() {
+        if (wm3Instance != null) {
+            return wm3Instance.getVideoWidth();
+        }
         return textureWidth;
     }
 
     public int getVideoHeight() {
+        if (wm3Instance != null) {
+            return wm3Instance.getVideoHeight();
+        }
         return textureHeight;
     }
 
     public boolean hasPlaybackError() {
-        return playbackError;
+        if (wm3Instance != null) {
+            return wm3Instance.hasError();
+        }
+        return vlcPlaybackError;
     }
 
     public boolean isSuspendedByDistance() {
@@ -435,10 +468,15 @@ public final class ScreenVideoPlayer {
         }
         disposed = true;
 
-        Minecraft.getInstance().execute(this::releaseTextureOnRenderThread);
+        if (wm3Instance != null) {
+            wm3Instance.dispose();
+            wm3Instance = null;
+        }
 
-        EmbeddedMediaPlayer playerToRelease = this.mediaPlayer;
-        this.mediaPlayer = null;
+        Minecraft.getInstance().execute(this::releaseVlcTextureOnRenderThread);
+
+        EmbeddedMediaPlayer playerToRelease = this.vlcPlayer;
+        this.vlcPlayer = null;
         MEDIA_CONTROL_EXECUTOR.execute(() -> {
             if (playerToRelease != null) {
                 try {
@@ -462,13 +500,13 @@ public final class ScreenVideoPlayer {
         });
     }
 
-    private void releaseTextureOnRenderThread() {
-        if (textureLocation != null) {
+    private void releaseVlcTextureOnRenderThread() {
+        if (vlcTextureLocation != null) {
             try {
-                Minecraft.getInstance().getTextureManager().release(textureLocation);
+                Minecraft.getInstance().getTextureManager().release(vlcTextureLocation);
             } catch (Exception ignored) {
             }
-            textureLocation = null;
+            vlcTextureLocation = null;
         }
         if (dynamicTexture != null) {
             try {
@@ -481,9 +519,6 @@ public final class ScreenVideoPlayer {
         textureHeight = 0;
     }
 
-    /**
-     * Resolves neocinema-local://<port>/stream/... into http://<connectedServerHost>:<port>/stream/...
-     */
     private static String resolveClientUrl(String rawStreamUrl) {
         if (rawStreamUrl == null || rawStreamUrl.isBlank()) {
             return "";
@@ -494,7 +529,7 @@ public final class ScreenVideoPlayer {
         String rest = rawStreamUrl.substring(LocalMediaHttpServer.AUTO_HOST_SCHEME.length());
         String host = inferConnectedServerHost();
         if (host.contains(":") && !host.startsWith("[")) {
-            host = "[" + host + "]"; // IPv6 literal formatting
+            host = "[" + host + "]";
         }
         return "http://" + host + ":" + rest;
     }
@@ -509,7 +544,6 @@ public final class ScreenVideoPlayer {
             ServerData serverData = conn.getServerData();
             if (serverData != null && serverData.ip != null && !serverData.ip.isBlank()) {
                 String ip = serverData.ip.trim();
-                // Strip ":port" from IPv4 or domain if present
                 if (ip.startsWith("[")) {
                     int closeBracket = ip.indexOf(']');
                     if (closeBracket > 0) {
@@ -531,9 +565,6 @@ public final class ScreenVideoPlayer {
         return "127.0.0.1";
     }
 
-    /**
-     * Computes exact shortest Euclidean distance from listener eye position to the 3D rectangular screen plane.
-     */
     private double computeDistanceToScreen(Vec3 eyePos, Direction facing, int widthBlocks, int heightBlocks) {
         double cx = pos.getX() + 0.5D + facing.getStepX() * 0.51D;
         double cy = pos.getY() + heightBlocks * 0.5D;
@@ -547,7 +578,6 @@ public final class ScreenVideoPlayer {
         double dy = eyePos.y - cy;
         double dz = eyePos.z - cz;
 
-        // Project delta onto screen basis (right, up, normal)
         double projRight = dx * rightDir.getStepX() + dz * rightDir.getStepZ();
         double projUp = dy;
         double projNormal = dx * facing.getStepX() + dz * facing.getStepZ();
@@ -581,7 +611,6 @@ public final class ScreenVideoPlayer {
                     bufferHeight = targetH;
                 }
             }
-            // Request RGBA directly from LibVLC swscale so glTexSubImage2D(GL_RGBA) uploads with zero CPU swizzling!
             return new BufferFormat("RGBA", targetW, targetH, new int[]{targetW * 4}, new int[]{targetH});
         }
 

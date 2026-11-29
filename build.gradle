@@ -16,9 +16,24 @@ java.toolchain.languageVersion = JavaLanguageVersion.of(21)
 
 repositories {
     mavenCentral()
+    exclusiveContent {
+        forRepository {
+            maven {
+                name = 'Modrinth'
+                url = 'https://api.modrinth.com/maven'
+            }
+        }
+        filter {
+            includeGroup 'maven.modrinth'
+        }
+    }
 }
 
 dependencies {
+    // Primary zero-VLC-install client backend: WATERMeDIA 3.0 API (optional at runtime via ModList check)
+    compileOnly "maven.modrinth:watermedia:qvK4FaDU"
+
+    // Fallback VLCJ backend
     implementation("uk.co.caprica:vlcj:4.8.3") {
         exclude group: 'net.java.dev.jna'
     }

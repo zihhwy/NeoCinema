@@ -293,9 +293,11 @@ public final class MediaSourceResolver {
                     title, durationMs, !audioUrl.isEmpty());
             return ResolvedMedia.ok(title, videoUrl, audioUrl, referer, userAgent, durationMs);
         } catch (IOException e) {
-            // If yt-dlp is not installed on server, inform admin clearly while falling back if URL might still be playable by VLC directly
-            LOGGER.warn("[NeoCinema] Could not launch yt-dlp ('{}'): {}", ytDlpExec, e.getMessage());
-            return ResolvedMedia.fail("服务端未安装或未找到 yt-dlp（网页平台链接需在服务器安装 yt-dlp，或直接输入 .mp4/.m3u8 直链）");
+            // Server does not have yt-dlp installed: pass original URL through so clients with WATERMeDIA 3.0
+            // can resolve web platforms directly using WATERMeDIA's built-in extractors!
+            LOGGER.info("[NeoCinema] Server yt-dlp not found ('{}'); forwarding raw URL to clients for client-side WATERMeDIA resolution: {}",
+                    ytDlpExec, url);
+            return ResolvedMedia.ok(extractUrlDisplayName(uri, url), url, "", "", "", 0L);
         } catch (Exception e) {
             LOGGER.error("[NeoCinema] Unexpected error resolving external URL {}", url, e);
             return ResolvedMedia.fail("解析外链出错: " + e.getMessage());
