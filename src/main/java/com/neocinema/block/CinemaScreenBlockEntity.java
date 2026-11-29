@@ -6,6 +6,7 @@ import com.neocinema.registry.ModRegistries;
 import com.neocinema.server.MediaSourceResolver;
 import com.neocinema.sync.CinemaPlaybackState;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.protocol.Packet;
@@ -17,6 +18,7 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.neoforged.neoforge.network.PacketDistributor;
@@ -33,6 +35,7 @@ public class CinemaScreenBlockEntity extends BlockEntity {
     private final AtomicLong resolveTaskCounter = new AtomicLong(0L);
     private int syncHeartbeatTicks = 0;
     private boolean restoredNeedsReResolve = false;
+    private boolean partsInitialized = false;
 
     public CinemaScreenBlockEntity(BlockPos pos, BlockState blockState) {
         super(ModRegistries.CINEMA_SCREEN_BE.get(), pos, blockState);
@@ -45,6 +48,11 @@ public class CinemaScreenBlockEntity extends BlockEntity {
     public static void serverTick(Level level, BlockPos pos, BlockState blockState, CinemaScreenBlockEntity be) {
         if (!(level instanceof ServerLevel serverLevel)) {
             return;
+        }
+
+        if (!be.partsInitialized) {
+            be.partsInitialized = true;
+            be.syncPartBlocks();
         }
 
         // If world reloaded with a local file (whose HMAC secret regenerated on server restart), refresh its stream URL seamlessly
@@ -367,6 +375,8 @@ public class CinemaScreenBlockEntity extends BlockEntity {
         int maxH = NeoCinemaConfig.COMMON.maxScreenHeight.get();
         int clampedW = Mth.clamp(width, 1, maxW);
         int clampedH = Mth.clamp(height, 1, maxH);
+        int oldW = this.state.screenWidth();
+        int oldH = this.state.screenHeight();
         updateState(new CinemaPlaybackState(
                 this.state.rawInput(),
                 this.state.title(),
@@ -388,6 +398,82 @@ public class CinemaScreenBlockEntity extends BlockEntity {
                 this.state.audioRange(),
                 this.state.revision() + 1L
         ));
+        if (oldW != clampedW || oldH != clampedH) {
+            clearPartBlocksInBounds(oldW, oldH);
+            syncPartBlocks();
+        }
+    }
+
+    public boolean coversBlockPos(BlockPos candidate) {
+        BlockState bs = getBlockState();
+        if (!bs.hasProperty(CinemaScreenBlock.FACING)) return false;
+        Direction facing = bs.getValue(CinemaScreenBlock.FACING);
+        Direction rightDir = facing.getCounterClockWise();
+
+        int w = Math.max(1, this.state.screenWidth());
+        int h = Math.max(1, this.state.screenHeight());
+        int minDx = -(w / 2);
+        int maxDx = minDx + w - 1;
+
+        int relX = candidate.getX() - this.worldPosition.getX();
+        int relY = candidate.getY() - this.worldPosition.getY();
+        int relZ = candidate.getZ() - this.worldPosition.getZ();
+
+        if (relY < 0 || relY >= h) return false;
+        int projRight = relX * rightDir.getStepX() + relZ * rightDir.getStepZ();
+        int projNormal = relX * facing.getStepX() + relZ * facing.getStepZ();
+        return projNormal == 0 && projRight >= minDx && projRight <= maxDx;
+    }
+
+    public void syncPartBlocks() {
+        if (this.level == null || this.level.isClientSide) return;
+        BlockState bs = getBlockState();
+        if (!bs.hasProperty(CinemaScreenBlock.FACING)) return;
+        Direction facing = bs.getValue(CinemaScreenBlock.FACING);
+        Direction rightDir = facing.getCounterClockWise();
+
+        int w = Math.max(1, this.state.screenWidth());
+        int h = Math.max(1, this.state.screenHeight());
+        int minDx = -(w / 2);
+        int maxDx = minDx + w - 1;
+
+        BlockState partState = ModRegistries.CINEMA_SCREEN_PART_BLOCK.get()
+                .defaultBlockState()
+                .setValue(CinemaScreenPartBlock.FACING, facing);
+
+        for (int dy = 0; dy < h; dy++) {
+            for (int dx = minDx; dx <= maxDx; dx++) {
+                BlockPos target = this.worldPosition.offset(rightDir.getStepX() * dx, dy, rightDir.getStepZ() * dx);
+                if (target.equals(this.worldPosition)) continue;
+                if (this.level.isLoaded(target) && this.level.getBlockState(target).isAir()) {
+                    this.level.setBlock(target, partState, Block.UPDATE_ALL);
+                }
+            }
+        }
+    }
+
+    public void clearPartBlocks() {
+        clearPartBlocksInBounds(this.state.screenWidth(), this.state.screenHeight());
+    }
+
+    private void clearPartBlocksInBounds(int w, int h) {
+        if (this.level == null || this.level.isClientSide) return;
+        BlockState bs = getBlockState();
+        if (!bs.hasProperty(CinemaScreenBlock.FACING)) return;
+        Direction facing = bs.getValue(CinemaScreenBlock.FACING);
+        Direction rightDir = facing.getCounterClockWise();
+
+        int minDx = -(Math.max(1, w) / 2);
+        int maxDx = minDx + Math.max(1, w) - 1;
+        for (int dy = 0; dy < Math.max(1, h); dy++) {
+            for (int dx = minDx; dx <= maxDx; dx++) {
+                BlockPos target = this.worldPosition.offset(rightDir.getStepX() * dx, dy, rightDir.getStepZ() * dx);
+                if (target.equals(this.worldPosition)) continue;
+                if (this.level.isLoaded(target) && this.level.getBlockState(target).is(ModRegistries.CINEMA_SCREEN_PART_BLOCK.get())) {
+                    this.level.setBlock(target, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL);
+                }
+            }
+        }
     }
 
     public void updateAudioAndLoop(float volume, int audioRange, boolean loop) {

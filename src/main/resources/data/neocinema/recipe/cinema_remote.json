@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "redstone",
+  "pattern": [
+    " T ",
+    "IBI",
+    " I "
+  ],
+  "key": {
+    "T": { "item": "minecraft:redstone_torch" },
+    "I": { "item": "minecraft:iron_ingot" },
+    "B": { "item": "minecraft:stone_button" }
+  },
+  "result": {
+    "id": "neocinema:cinema_remote",
+    "count": 1
+  }
+}

@@ -3,12 +3,13 @@ package com.neocinema.registry;
 import com.neocinema.NeoCinemaMod;
 import com.neocinema.block.CinemaScreenBlock;
 import com.neocinema.block.CinemaScreenBlockEntity;
+import com.neocinema.block.CinemaScreenPartBlock;
+import com.neocinema.item.CinemaRemoteItem;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.CreativeModeTab;
 import net.minecraft.world.item.Item;
-import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.SoundType;
 import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.state.BlockBehaviour;
@@ -36,10 +37,25 @@ public final class ModRegistries {
                     .lightLevel(state -> 4))
     );
 
+    public static final DeferredBlock<CinemaScreenPartBlock> CINEMA_SCREEN_PART_BLOCK = BLOCKS.register(
+            "cinema_screen_part",
+            () -> new CinemaScreenPartBlock(BlockBehaviour.Properties.of()
+                    .mapColor(MapColor.COLOR_BLACK)
+                    .strength(2.0F, 6.0F)
+                    .sound(SoundType.METAL)
+                    .noOcclusion()
+                    .noLootTable())
+    );
+
     public static final DeferredItem<BlockItem> CINEMA_SCREEN_ITEM = ITEMS.registerSimpleBlockItem(
             "cinema_screen",
             CINEMA_SCREEN_BLOCK,
             new Item.Properties()
+    );
+
+    public static final DeferredItem<CinemaRemoteItem> CINEMA_REMOTE_ITEM = ITEMS.register(
+            "cinema_remote",
+            () -> new CinemaRemoteItem(new Item.Properties().stacksTo(1))
     );
 
     @SuppressWarnings("DataFlowIssue")
@@ -57,7 +73,10 @@ public final class ModRegistries {
             () -> CreativeModeTab.builder()
                     .title(Component.translatable("itemGroup.neocinema"))
                     .icon(() -> CINEMA_SCREEN_ITEM.get().getDefaultInstance())
-                    .displayItems((params, output) -> output.accept(CINEMA_SCREEN_ITEM.get()))
+                    .displayItems((params, output) -> {
+                        output.accept(CINEMA_SCREEN_ITEM.get());
+                        output.accept(CINEMA_REMOTE_ITEM.get());
+                    })
                     .build()
     );
 

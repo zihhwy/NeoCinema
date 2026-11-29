@@ -309,7 +309,7 @@ public final class ModNetwork {
                 if (!(context.player() instanceof ServerPlayer player)) {
                     return;
                 }
-                if (player.distanceToSqr(payload.pos.getCenter()) > 128.0D * 128.0D) {
+                if (!player.level().isLoaded(payload.pos) || player.distanceToSqr(payload.pos.getCenter()) > 512.0D * 512.0D) {
                     return;
                 }
                 BlockEntity be = player.level().getBlockEntity(payload.pos);

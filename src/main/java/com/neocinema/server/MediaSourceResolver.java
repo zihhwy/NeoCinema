@@ -84,10 +84,11 @@ public final class MediaSourceResolver {
             return CompletableFuture.completedFuture(resolveLocalFile(input));
         }
 
-        // 2. Validate URL scheme
+        // 2. Validate & sanitize URL (strip noisy tracking query params from Bilibili / YouTube URLs)
+        final String cleanInput = sanitizePlatformUrl(input);
         URI uri;
         try {
-            uri = URI.create(input);
+            uri = URI.create(cleanInput);
         } catch (IllegalArgumentException e) {
             return CompletableFuture.completedFuture(ResolvedMedia.fail("无效的链接格式: " + e.getMessage()));
         }
@@ -95,7 +96,7 @@ public final class MediaSourceResolver {
         String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
         if (scheme.equals("rtmp") || scheme.equals("rtmps") || scheme.equals("rtsp") || scheme.equals("mms")) {
             return CompletableFuture.completedFuture(
-                    ResolvedMedia.ok(extractUrlDisplayName(uri, input), input, "", "", "", 0L)
+                    ResolvedMedia.ok(extractUrlDisplayName(uri, cleanInput), cleanInput, "", "", "", 0L)
             );
         }
 
@@ -105,12 +106,12 @@ public final class MediaSourceResolver {
 
         // 3. Direct HTTP/HTTPS stream check
         if (isDirectMediaUrl(uri) || !NeoCinemaConfig.COMMON.enableYtDlp.get()) {
-            String title = extractUrlDisplayName(uri, input);
-            return CompletableFuture.completedFuture(ResolvedMedia.ok(title, input, "", "", "", 0L));
+            String title = extractUrlDisplayName(uri, cleanInput);
+            return CompletableFuture.completedFuture(ResolvedMedia.ok(title, cleanInput, "", "", "", 0L));
         }
 
         // 4. Platform URL -> resolve asynchronously via yt-dlp on server
-        return CompletableFuture.supplyAsync(() -> resolveWithYtDlp(input, uri), RESOLVER_EXECUTOR);
+        return CompletableFuture.supplyAsync(() -> resolveWithYtDlp(cleanInput, uri), RESOLVER_EXECUTOR);
     }
 
     private static ResolvedMedia resolveLocalFile(String relativePath) {
@@ -130,6 +131,33 @@ public final class MediaSourceResolver {
         }
         String fileName = safeFile.getFileName().toString();
         return ResolvedMedia.ok("[本地] " + fileName, streamUrl, "", "", "", 0L);
+    }
+
+    private static String sanitizePlatformUrl(String rawUrl) {
+        try {
+            URI u = URI.create(rawUrl);
+            String host = u.getHost();
+            if (host == null) return rawUrl;
+            String lowerHost = host.toLowerCase(Locale.ROOT);
+            if (lowerHost.contains("bilibili.com") && u.getRawQuery() != null) {
+                // Keep only essential pagination parameter (?p=N), strip tracking clutter (trackid, spm_id_from, vd_source, etc.)
+                StringBuilder cleanQuery = new StringBuilder();
+                for (String param : u.getRawQuery().split("&")) {
+                    if (param.startsWith("p=")) {
+                        if (!cleanQuery.isEmpty()) cleanQuery.append('&');
+                        cleanQuery.append(param);
+                    }
+                }
+                String basePath = u.getRawPath();
+                if (basePath != null && basePath.endsWith("/") && basePath.length() > 1) {
+                    basePath = basePath.substring(0, basePath.length() - 1);
+                }
+                return u.getScheme() + "://" + u.getAuthority() + (basePath == null ? "" : basePath)
+                        + (cleanQuery.isEmpty() ? "" : "?" + cleanQuery);
+            }
+        } catch (Exception ignored) {
+        }
+        return rawUrl;
     }
 
     private static boolean isDirectMediaUrl(URI uri) {
