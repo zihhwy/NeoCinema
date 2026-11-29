@@ -6,6 +6,7 @@ import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.neocinema.block.CinemaScreenBlockEntity;
 import com.neocinema.config.NeoCinemaConfig;
+import com.neocinema.network.ModNetwork;
 import com.neocinema.server.LocalMediaHttpServer;
 import com.neocinema.sync.CinemaPlaybackState;
 import net.minecraft.commands.CommandSourceStack;
@@ -13,7 +14,10 @@ import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.phys.Vec3;
 
 import java.util.List;
 
@@ -26,8 +30,31 @@ public final class CinemaCommand {
 
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
         dispatcher.register(Commands.literal("cinema")
-                .requires(src -> src.hasPermission(NeoCinemaConfig.COMMON.controlPermissionLevel.get()))
+                .then(Commands.literal("dm")
+                        .then(Commands.argument("message", StringArgumentType.greedyString())
+                                .executes(ctx -> sendNearestDanmaku(ctx.getSource(), StringArgumentType.getString(ctx, "message")))))
+                .then(Commands.literal("danmaku")
+                        .then(Commands.argument("message", StringArgumentType.greedyString())
+                                .executes(ctx -> sendNearestDanmaku(ctx.getSource(), StringArgumentType.getString(ctx, "message")))))
+                .then(Commands.literal("dmpos")
+                        .then(Commands.argument("pos", BlockPosArgument.blockPos())
+                                .then(Commands.argument("message", StringArgumentType.greedyString())
+                                        .executes(ctx -> {
+                                            BlockPos pos = BlockPosArgument.getLoadedBlockPos(ctx, "pos");
+                                            CinemaScreenBlockEntity screen = getScreen(ctx.getSource(), pos);
+                                            if (screen == null) return 0;
+                                            String msg = StringArgumentType.getString(ctx, "message");
+                                            ModNetwork.broadcastScreenDanmaku(
+                                                    ctx.getSource().getLevel(),
+                                                    pos,
+                                                    ctx.getSource().getTextName(),
+                                                    msg,
+                                                    0x55EEFF
+                                            );
+                                            return 1;
+                                        }))))
                 .then(Commands.literal("list")
+                        .requires(src -> src.hasPermission(NeoCinemaConfig.COMMON.controlPermissionLevel.get()))
                         .executes(ctx -> {
                             List<String> files = LocalMediaHttpServer.getInstance().listAvailableVideos();
                             if (files.isEmpty()) {
@@ -43,6 +70,7 @@ public final class CinemaCommand {
                             return files.size();
                         }))
                 .then(Commands.literal("play")
+                        .requires(src -> src.hasPermission(NeoCinemaConfig.COMMON.controlPermissionLevel.get()))
                         .then(Commands.argument("pos", BlockPosArgument.blockPos())
                                 .then(Commands.argument("source", StringArgumentType.greedyString())
                                         .executes(ctx -> {
@@ -56,6 +84,7 @@ public final class CinemaCommand {
                                             return 1;
                                         }))))
                 .then(Commands.literal("pause")
+                        .requires(src -> src.hasPermission(NeoCinemaConfig.COMMON.controlPermissionLevel.get()))
                         .then(Commands.argument("pos", BlockPosArgument.blockPos())
                                 .executes(ctx -> {
                                     BlockPos pos = BlockPosArgument.getLoadedBlockPos(ctx, "pos");
@@ -66,6 +95,7 @@ public final class CinemaCommand {
                                     return 1;
                                 })))
                 .then(Commands.literal("resume")
+                        .requires(src -> src.hasPermission(NeoCinemaConfig.COMMON.controlPermissionLevel.get()))
                         .then(Commands.argument("pos", BlockPosArgument.blockPos())
                                 .executes(ctx -> {
                                     BlockPos pos = BlockPosArgument.getLoadedBlockPos(ctx, "pos");
@@ -76,6 +106,7 @@ public final class CinemaCommand {
                                     return 1;
                                 })))
                 .then(Commands.literal("stop")
+                        .requires(src -> src.hasPermission(NeoCinemaConfig.COMMON.controlPermissionLevel.get()))
                         .then(Commands.argument("pos", BlockPosArgument.blockPos())
                                 .executes(ctx -> {
                                     BlockPos pos = BlockPosArgument.getLoadedBlockPos(ctx, "pos");
@@ -86,6 +117,7 @@ public final class CinemaCommand {
                                     return 1;
                                 })))
                 .then(Commands.literal("seek")
+                        .requires(src -> src.hasPermission(NeoCinemaConfig.COMMON.controlPermissionLevel.get()))
                         .then(Commands.argument("pos", BlockPosArgument.blockPos())
                                 .then(Commands.argument("seconds", IntegerArgumentType.integer(0))
                                         .executes(ctx -> {
@@ -103,6 +135,7 @@ public final class CinemaCommand {
                                             return 1;
                                         }))))
                 .then(Commands.literal("speed")
+                        .requires(src -> src.hasPermission(NeoCinemaConfig.COMMON.controlPermissionLevel.get()))
                         .then(Commands.argument("pos", BlockPosArgument.blockPos())
                                 .then(Commands.argument("rate", FloatArgumentType.floatArg(0.25f, 3.0f))
                                         .executes(ctx -> {
@@ -120,6 +153,7 @@ public final class CinemaCommand {
                                             return 1;
                                         }))))
                 .then(Commands.literal("resync")
+                        .requires(src -> src.hasPermission(NeoCinemaConfig.COMMON.controlPermissionLevel.get()))
                         .then(Commands.argument("pos", BlockPosArgument.blockPos())
                                 .executes(ctx -> {
                                     BlockPos pos = BlockPosArgument.getLoadedBlockPos(ctx, "pos");
@@ -130,10 +164,11 @@ public final class CinemaCommand {
                                     return 1;
                                 })))
                 .then(Commands.literal("size")
+                        .requires(src -> src.hasPermission(NeoCinemaConfig.COMMON.controlPermissionLevel.get()))
                         .then(Commands.argument("pos", BlockPosArgument.blockPos())
                                 .then(Commands.argument("width", IntegerArgumentType.integer(1, 64))
                                         .then(Commands.argument("height", IntegerArgumentType.integer(1, 36))
-                                                .executes(ctx -> {
+                                                 .executes(ctx -> {
                                                     BlockPos pos = BlockPosArgument.getLoadedBlockPos(ctx, "pos");
                                                     int w = IntegerArgumentType.getInteger(ctx, "width");
                                                     int h = IntegerArgumentType.getInteger(ctx, "height");
@@ -145,6 +180,7 @@ public final class CinemaCommand {
                                                     return 1;
                                                 })))))
                 .then(Commands.literal("volume")
+                        .requires(src -> src.hasPermission(NeoCinemaConfig.COMMON.controlPermissionLevel.get()))
                         .then(Commands.argument("pos", BlockPosArgument.blockPos())
                                 .then(Commands.argument("volume", FloatArgumentType.floatArg(0.0f, 2.0f))
                                         .executes(ctx -> {
@@ -180,6 +216,44 @@ public final class CinemaCommand {
                                     return 1;
                                 })))
         );
+    }
+
+    private static int sendNearestDanmaku(CommandSourceStack source, String message) {
+        ServerLevel level = source.getLevel();
+        Vec3 origin = source.getPosition();
+        int centerChunkX = ((int) Math.floor(origin.x)) >> 4;
+        int centerChunkZ = ((int) Math.floor(origin.z)) >> 4;
+
+        BlockPos nearestPos = null;
+        double bestDistSq = 128.0D * 128.0D;
+        for (int dx = -8; dx <= 8; dx++) {
+            for (int dz = -8; dz <= 8; dz++) {
+                int cx = centerChunkX + dx;
+                int cz = centerChunkZ + dz;
+                if (!level.hasChunk(cx, cz)) continue;
+                LevelChunk chunk = level.getChunk(cx, cz);
+                for (BlockEntity be : chunk.getBlockEntities().values()) {
+                    if (be instanceof CinemaScreenBlockEntity screenBe) {
+                        double dSq = be.getBlockPos().getCenter().distanceToSqr(origin);
+                        // Prefer actively playing screens if multiple exist nearby
+                        if (screenBe.getSnapshot().hasPlayableStream()) {
+                            dSq *= 0.25D;
+                        }
+                        if (dSq < bestDistSq) {
+                            bestDistSq = dSq;
+                            nearestPos = be.getBlockPos();
+                        }
+                    }
+                }
+            }
+        }
+
+        if (nearestPos == null) {
+            source.sendFailure(Component.literal("§c[NeoCinema] 附近 128 格内没有找到放映幕布！"));
+            return 0;
+        }
+        ModNetwork.broadcastScreenDanmaku(level, nearestPos, source.getTextName(), message, 0x55EEFF);
+        return 1;
     }
 
     private static CinemaScreenBlockEntity getScreen(CommandSourceStack source, BlockPos pos) {

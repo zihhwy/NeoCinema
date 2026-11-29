@@ -8,9 +8,9 @@
 > [!IMPORTANT]
 > **安装必读（客户端免安装 VLC 外部软件！）**
 > 本模组原生对接 **WATERMeDIA 3.0** 硬件加速解码，玩家电脑**无需安装 VLC 等任何外部播放器软件**！
-> - **服务端 `mods/`（只装 1 个）**：仅放入 [`neocinema-neoforge-1.21.1-1.4.0.jar`](../../releases/latest)（⚠️ 切勿往服务端放 `watermedia`！）
+> - **服务端 `mods/`（只装 1 个）**：仅放入 [`neocinema-neoforge-1.21.1-1.5.0.jar`](../../releases/latest)（⚠️ 切勿往服务端放 `watermedia`！）
 > - **客户端 `mods/`（共装 3 个）**：同时放入以下 3 个模组即可直接进服观影（制作客户端整合包时直接把这 3 个放进 `mods/` 发给玩家即可）：
->   1. [`neocinema-neoforge-1.21.1-1.4.0.jar`](../../releases/latest)（本放映模组）
+>   1. [`neocinema-neoforge-1.21.1-1.5.0.jar`](../../releases/latest)（本放映模组）
 >   2. [**WATERMeDIA: Multimedia API (3.0.x)**](https://modrinth.com/mod/watermedia/versions?g=1.21.1&l=neoforge)（解码框架前置）
 >   3. [**WATERMeDIA: Binaries (3.0.x)**](https://modrinth.com/mod/watermedia-binaries/versions)（解码二进制库前置，必须一起放，否则启动会提示缺少 `watermedia_binaries`）
 
@@ -26,6 +26,7 @@
 | :--- | :--- |
 | **📦 免装软件开箱即用** | 原生集成 **WATERMeDIA 3.0 (`FFMediaPlayer` + `GLEngine` + `ALEngine`)**，整合包直接附带模组即可观看，玩家无需在系统安装 VLC |
 | **📱 B站扫码登录 & 全服共享超清** | 无需笨重 Chromium 浏览器！控制台内置 **B站官方二维码扫码登录**，解锁 **1080P / 1080P60 / 4K 原画**，并支持**服主一键开启全服共享高清开关**（0 FRP 流量） |
+| **💬 B站原版弹幕 & 联机实时弹幕** | 自动加载 **B站视频 / 番剧电影时间轴彩色弹幕** 与 **B站直播间实时弹幕**（严格内嵌裁剪于金属幕布框内，支持半屏防挡字幕/满屏/关闭），并支持**服内全体玩家发彩色互动弹幕上墙** |
 | **⏱️ 毫秒级多端同步** | 内置 **NTP 最小 RTT 时钟偏移校准** + **服务端时间轴锚点**；误差 120ms~1.2s 时自动以 `0.95x / 1.05x` 平滑倍速无感追平，告别进度不一致与频繁跳帧爆音 |
 | **📂 服务端本地大视频点播** | 基于 JDK 21 虚拟线程的轻量 **HTTP 1.1 Range (`206 Partial Content`)** 流媒体服务，支持 GB 级电影边下边播、秒拖进度条与 HMAC 动态签名防盗链 |
 | **🌐 点播 + B站/油管直播** | 原生支持 `.mp4` / `.mkv` / `.m3u8` 直链、B站/油管普通视频，以及 **B站直播 (`live.bilibili.com/房间号`)** 与 **YouTube Live 实时直播间** |
@@ -113,6 +114,9 @@
 ## ⌨️ 管理员与命令方块指令 (`/cinema`)
 
 ```mcfunction
+# 【全员可用】向附近正在放映的幕布发送一条实时彩色互动弹幕
+/cinema dm 前方高能名场面！
+
 # 查看服务端 cinema_videos 目录下的本地视频列表
 /cinema list
 

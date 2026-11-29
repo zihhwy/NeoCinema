@@ -106,6 +106,8 @@ public final class NeoCinemaConfig {
         public final ModConfigSpec.BooleanValue enableRendering;
         public final ModConfigSpec.DoubleValue clientVolumeMultiplier;
         public final ModConfigSpec.ConfigValue<String> preferredQuality;
+        public final ModConfigSpec.ConfigValue<String> danmakuMode;
+        public final ModConfigSpec.DoubleValue danmakuOpacity;
         public final ModConfigSpec.ConfigValue<String> customLibVlcPath;
         public final ModConfigSpec.IntValue maxDecodeDistance;
         public final ModConfigSpec.IntValue networkCachingMs;
@@ -123,6 +125,12 @@ public final class NeoCinemaConfig {
             preferredQuality = builder
                     .comment("Preferred stream resolution tier: '720P', '1080P', or '4K' (4K/1080P60 on Bilibili requires Bilibili login or server shared HD)")
                     .define("preferredQuality", "1080P");
+            danmakuMode = builder
+                    .comment("Danmaku display mode on 3D screens: 'HALF' (top 55%, subtitle-safe), 'FULL' (full screen), or 'OFF' (disabled)")
+                    .define("danmakuMode", "HALF");
+            danmakuOpacity = builder
+                    .comment("Danmaku text opacity on 3D screens (0.20 ~ 1.00)")
+                    .defineInRange("danmakuOpacity", 0.88D, 0.20D, 1.0D);
             customLibVlcPath = builder
                     .comment("Optional custom directory containing LibVLC native libraries (libvlc.dll / libvlc.so / libvlc.dylib). Leave empty for automatic VLC / WATERMeDIA detection.")
                     .define("customLibVlcPath", "");

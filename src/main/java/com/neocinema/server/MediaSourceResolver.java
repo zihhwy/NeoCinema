@@ -116,8 +116,9 @@ public final class MediaSourceResolver {
             );
         }
 
-        // 4. Direct HTTP/HTTPS stream check
-        if (isDirectMediaUrl(uri) || !NeoCinemaConfig.COMMON.enableYtDlp.get()) {
+        // 4. Direct HTTP/HTTPS stream check OR Bilibili platform URLs (forwarded directly to clients so WATERMeDIA 3.0
+        //    resolves 1080P/4K/Bangumi with the logged-in/shared Bilibili VIP cookie and Danmaku engine gets the source URL!)
+        if (isDirectMediaUrl(uri) || isClientNativeBilibiliUrl(uri) || !NeoCinemaConfig.COMMON.enableYtDlp.get()) {
             String title = extractUrlDisplayName(uri, cleanInput);
             return CompletableFuture.completedFuture(ResolvedMedia.ok(title, cleanInput, "", "", "", 0L, false));
         }
@@ -215,6 +216,13 @@ public final class MediaSourceResolver {
         } catch (Exception ignored) {
         }
         return rawUrl;
+    }
+
+    private static boolean isClientNativeBilibiliUrl(URI uri) {
+        String host = uri.getHost();
+        if (host == null) return false;
+        String h = host.toLowerCase(Locale.ROOT);
+        return h.equals("bilibili.com") || h.endsWith(".bilibili.com") || h.equals("b23.tv");
     }
 
     private static boolean isDirectMediaUrl(URI uri) {

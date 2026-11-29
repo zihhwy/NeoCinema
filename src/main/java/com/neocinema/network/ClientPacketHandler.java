@@ -17,4 +17,6 @@ public interface ClientPacketHandler {
     void onLocalFilesList(BlockPos pos, List<String> localFiles);
 
     void onSharedBiliSync(boolean active, String accountName, String vipLabel, String cookie);
+
+    void onBroadcastDanmaku(BlockPos pos, String senderName, String content, int rgbColor);
 }

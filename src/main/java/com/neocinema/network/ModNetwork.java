@@ -49,6 +49,21 @@ public final class ModNetwork {
         registrar.playToServer(CinemaControlActionPayload.TYPE, CinemaControlActionPayload.STREAM_CODEC, CinemaControlActionPayload::handle);
         registrar.playToClient(SharedBiliCredentialSyncPayload.TYPE, SharedBiliCredentialSyncPayload.STREAM_CODEC, SharedBiliCredentialSyncPayload::handle);
         registrar.playToServer(UpdateSharedBiliCredentialPayload.TYPE, UpdateSharedBiliCredentialPayload.STREAM_CODEC, UpdateSharedBiliCredentialPayload::handle);
+        registrar.playToServer(SendDanmakuPayload.TYPE, SendDanmakuPayload.STREAM_CODEC, SendDanmakuPayload::handle);
+        registrar.playToClient(BroadcastDanmakuPayload.TYPE, BroadcastDanmakuPayload.STREAM_CODEC, BroadcastDanmakuPayload::handle);
+    }
+
+    public static void broadcastScreenDanmaku(net.minecraft.server.level.ServerLevel level, BlockPos pos,
+                                              String senderName, String content, int rgbColor) {
+        if (content == null) return;
+        String clean = content.replace('\r', ' ').replace('\n', ' ').trim();
+        if (clean.isEmpty()) return;
+        if (clean.length() > 72) {
+            clean = clean.substring(0, 72);
+        }
+        int color = (rgbColor & 0xFFFFFF) == 0 ? 0x55EEFF : (rgbColor & 0xFFFFFF);
+        BroadcastDanmakuPayload pkt = new BroadcastDanmakuPayload(pos, senderName == null ? "" : senderName, clean, color);
+        PacketDistributor.sendToPlayersNear(level, null, pos.getX() + 0.5D, pos.getY() + 0.5D, pos.getZ() + 0.5D, 192.0D, pkt);
     }
 
     // 1. Clock Sync Ping (Client -> Server)
@@ -490,6 +505,95 @@ public final class ModNetwork {
                         ? ("§a[NeoCinema] 已开启全服共享 B站超清凭证 (账号: " + payload.accountName() + ")，全服玩家现可直接观看 1080P/4K！")
                         : "§e[NeoCinema] 已关闭并清除服务端共享 B站凭证。";
                 player.displayClientMessage(net.minecraft.network.chat.Component.literal(tip), false);
+            });
+        }
+    }
+
+    // 9. Client -> Server Send In-Game Player Danmaku (allowed for all viewers near the screen!)
+    private static final java.util.Map<java.util.UUID, Long> LAST_DANMAKU_MS = new java.util.concurrent.ConcurrentHashMap<>();
+
+    public record SendDanmakuPayload(BlockPos pos, String content, int rgbColor) implements CustomPacketPayload {
+        public static final Type<SendDanmakuPayload> TYPE =
+                new Type<>(ResourceLocation.fromNamespaceAndPath(NeoCinemaMod.MOD_ID, "send_danmaku"));
+        public static final StreamCodec<ByteBuf, SendDanmakuPayload> STREAM_CODEC = StreamCodec.of(
+                SendDanmakuPayload::encode,
+                SendDanmakuPayload::decode
+        );
+
+        private static void encode(ByteBuf raw, SendDanmakuPayload p) {
+            FriendlyByteBuf buf = new FriendlyByteBuf(raw);
+            buf.writeBlockPos(p.pos);
+            buf.writeUtf(p.content == null ? "" : p.content, 128);
+            buf.writeInt(p.rgbColor);
+        }
+
+        private static SendDanmakuPayload decode(ByteBuf raw) {
+            FriendlyByteBuf buf = new FriendlyByteBuf(raw);
+            return new SendDanmakuPayload(buf.readBlockPos(), buf.readUtf(128), buf.readInt());
+        }
+
+        @Override
+        public Type<? extends CustomPacketPayload> type() {
+            return TYPE;
+        }
+
+        public static void handle(SendDanmakuPayload payload, IPayloadContext context) {
+            context.enqueueWork(() -> {
+                if (!(context.player() instanceof ServerPlayer player)) {
+                    return;
+                }
+                if (!(player.level() instanceof net.minecraft.server.level.ServerLevel serverLevel)) {
+                    return;
+                }
+                if (!serverLevel.isLoaded(payload.pos) || player.distanceToSqr(payload.pos.getCenter()) > 512.0D * 512.0D) {
+                    return;
+                }
+                if (!(serverLevel.getBlockEntity(payload.pos) instanceof CinemaScreenBlockEntity)) {
+                    return;
+                }
+                long now = System.currentTimeMillis();
+                Long prev = LAST_DANMAKU_MS.put(player.getUUID(), now);
+                if (prev != null && now - prev < 400L) {
+                    return;
+                }
+                broadcastScreenDanmaku(serverLevel, payload.pos, player.getGameProfile().getName(), payload.content(), payload.rgbColor());
+            });
+        }
+    }
+
+    // 10. Server -> Client Broadcast In-Game Player Danmaku
+    public record BroadcastDanmakuPayload(BlockPos pos, String senderName, String content, int rgbColor) implements CustomPacketPayload {
+        public static final Type<BroadcastDanmakuPayload> TYPE =
+                new Type<>(ResourceLocation.fromNamespaceAndPath(NeoCinemaMod.MOD_ID, "broadcast_danmaku"));
+        public static final StreamCodec<ByteBuf, BroadcastDanmakuPayload> STREAM_CODEC = StreamCodec.of(
+                BroadcastDanmakuPayload::encode,
+                BroadcastDanmakuPayload::decode
+        );
+
+        private static void encode(ByteBuf raw, BroadcastDanmakuPayload p) {
+            FriendlyByteBuf buf = new FriendlyByteBuf(raw);
+            buf.writeBlockPos(p.pos);
+            buf.writeUtf(p.senderName == null ? "" : p.senderName, 64);
+            buf.writeUtf(p.content == null ? "" : p.content, 128);
+            buf.writeInt(p.rgbColor);
+        }
+
+        private static BroadcastDanmakuPayload decode(ByteBuf raw) {
+            FriendlyByteBuf buf = new FriendlyByteBuf(raw);
+            return new BroadcastDanmakuPayload(buf.readBlockPos(), buf.readUtf(64), buf.readUtf(128), buf.readInt());
+        }
+
+        @Override
+        public Type<? extends CustomPacketPayload> type() {
+            return TYPE;
+        }
+
+        public static void handle(BroadcastDanmakuPayload payload, IPayloadContext context) {
+            context.enqueueWork(() -> {
+                ClientPacketHandler h = clientHandler;
+                if (h != null) {
+                    h.onBroadcastDanmaku(payload.pos(), payload.senderName(), payload.content(), payload.rgbColor());
+                }
             });
         }
     }

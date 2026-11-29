@@ -3,6 +3,7 @@ package com.neocinema.client;
 import com.neocinema.NeoCinemaMod;
 import com.neocinema.block.CinemaScreenBlock;
 import com.neocinema.block.CinemaScreenBlockEntity;
+import com.neocinema.client.danmaku.ScreenDanmakuManager;
 import com.neocinema.client.gui.CinemaControlScreen;
 import com.neocinema.client.render.CinemaScreenRenderer;
 import com.neocinema.client.video.ClientBiliAuthManager;
@@ -59,6 +60,7 @@ public final class ClientCinemaManager implements ClientPacketHandler {
             player.dispose();
         }
         activePlayers.clear();
+        ScreenDanmakuManager.INSTANCE.clearAll();
     }
 
     public void reloadAllActiveStreams() {
@@ -73,6 +75,7 @@ public final class ClientCinemaManager implements ClientPacketHandler {
         if (mc.level != null && mc.level.getBlockEntity(pos) instanceof CinemaScreenBlockEntity screenBe) {
             screenBe.applyClientState(state);
         }
+        ScreenDanmakuManager.INSTANCE.tickScreen(pos, state);
         if (mc.screen instanceof CinemaControlScreen gui && gui.getScreenPos().equals(pos)) {
             gui.onStateUpdated(state);
         }
@@ -104,6 +107,11 @@ public final class ClientCinemaManager implements ClientPacketHandler {
         }
     }
 
+    @Override
+    public void onBroadcastDanmaku(BlockPos pos, String senderName, String content, int rgbColor) {
+        ScreenDanmakuManager.INSTANCE.addPlayerDanmaku(pos, senderName, content, rgbColor);
+    }
+
     private void onClientTick() {
         Minecraft mc = Minecraft.getInstance();
         ClientLevel level = mc.level;
@@ -131,12 +139,14 @@ public final class ClientCinemaManager implements ClientPacketHandler {
 
             if (!level.isLoaded(pos)) {
                 videoPlayer.dispose();
+                ScreenDanmakuManager.INSTANCE.removeScreen(pos);
                 it.remove();
                 continue;
             }
             BlockEntity be = level.getBlockEntity(pos);
             if (!(be instanceof CinemaScreenBlockEntity screenBe)) {
                 videoPlayer.dispose();
+                ScreenDanmakuManager.INSTANCE.removeScreen(pos);
                 it.remove();
                 continue;
             }
@@ -144,7 +154,9 @@ public final class ClientCinemaManager implements ClientPacketHandler {
             Direction facing = blockState.hasProperty(CinemaScreenBlock.FACING)
                     ? blockState.getValue(CinemaScreenBlock.FACING)
                     : Direction.NORTH;
-            videoPlayer.tick(screenBe.getSnapshot(), facing);
+            CinemaPlaybackState snap = screenBe.getSnapshot();
+            videoPlayer.tick(snap, facing);
+            ScreenDanmakuManager.INSTANCE.tickScreen(pos, snap);
         }
     }
 

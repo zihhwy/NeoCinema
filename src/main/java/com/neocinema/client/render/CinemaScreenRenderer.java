@@ -7,10 +7,12 @@ import com.neocinema.NeoCinemaMod;
 import com.neocinema.block.CinemaScreenBlock;
 import com.neocinema.block.CinemaScreenBlockEntity;
 import com.neocinema.client.ClientCinemaManager;
+import com.neocinema.client.danmaku.ScreenDanmakuManager;
 import com.neocinema.client.video.ScreenVideoPlayer;
 import com.neocinema.client.video.WaterMedia3Backend;
 import com.neocinema.config.NeoCinemaConfig;
 import com.neocinema.sync.CinemaPlaybackState;
+import com.neocinema.sync.ClientClockSync;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.renderer.LightTexture;
 import net.minecraft.client.renderer.MultiBufferSource;
@@ -21,10 +23,13 @@ import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.util.Mth;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.neoforged.fml.ModList;
 import org.joml.Matrix4f;
+
+import java.util.List;
 
 /**
  * Renders a physicalized 3D industrial cinema screen structure:
@@ -182,8 +187,26 @@ public class CinemaScreenRenderer implements BlockEntityRenderer<CinemaScreenBlo
             renderedVideo = true;
         }
 
-        // 4. Render status overlay on front face ONLY (skip if camera is behind the screen plane!)
-        if (!renderedVideo && isCameraInFrontOfScreen(blockEntity.getBlockPos(), facing)) {
+        boolean frontVisible = isCameraInFrontOfScreen(blockEntity.getBlockPos(), facing);
+
+        // 4. Render Bilibili VOD / Live / Multiplayer Danmaku strictly clipped within [innerX0, innerX1]
+        if (frontVisible && NeoCinemaConfig.CLIENT.enableRendering.get()) {
+            String dmMode = NeoCinemaConfig.CLIENT.danmakuMode.get();
+            if (!"OFF".equalsIgnoreCase(dmMode)) {
+                boolean fullScreenDm = "FULL".equalsIgnoreCase(dmMode);
+                long mediaNowMs = state.computePositionMs(ClientClockSync.estimatedServerTimeMs());
+                List<ScreenDanmakuManager.RenderBullet> bullets = ScreenDanmakuManager.INSTANCE.collectVisibleBullets(
+                        blockEntity.getBlockPos(), state, mediaNowMs, fullScreenDm
+                );
+                if (!bullets.isEmpty()) {
+                    renderDanmakuLayer(poseStack, bufferSource, bullets, innerX0, innerY0, innerX1, innerY1,
+                            fullScreenDm, renderedVideo);
+                }
+            }
+        }
+
+        // 5. Render status overlay on front face ONLY (skip if camera is behind the screen plane!)
+        if (!renderedVideo && frontVisible) {
             String line1;
             String line2 = "";
             int color1 = 0xFFFFFF;
@@ -242,6 +265,135 @@ public class CinemaScreenRenderer implements BlockEntityRenderer<CinemaScreenBlo
         double screenPlaneZ = controllerPos.getZ() + 0.5D + facing.getStepZ() * 0.46D;
         double dot = (camPos.x - screenPlaneX) * facing.getStepX() + (camPos.z - screenPlaneZ) * facing.getStepZ();
         return dot >= 0.0D;
+    }
+
+    private void renderDanmakuLayer(PoseStack poseStack, MultiBufferSource bufferSource,
+                                    List<ScreenDanmakuManager.RenderBullet> bullets,
+                                    float innerX0, float innerY0, float innerX1, float innerY1,
+                                    boolean fullScreenMode, boolean videoActive) {
+        float innerW = innerX1 - innerX0;
+        float innerH = innerY1 - innerY0;
+        if (innerW <= 0.2F || innerH <= 0.2F) {
+            return;
+        }
+
+        // Scale danmaku cleanly with screen height (~12 comfortable rows across full screen height)
+        float fontScale = Mth.clamp((innerH * 0.072F) / 10.0F, 0.006F, 0.052F);
+        float rowStepPx = 11.2F;
+
+        int alpha = Mth.clamp((int) Math.round(NeoCinemaConfig.CLIENT.danmakuOpacity.get() * 255.0D), 55, 255);
+
+        poseStack.pushPose();
+        // Place danmaku at z = 0.013F: in front of video (0.009F), tucked behind raised outer steel bezel (0.06F)!
+        poseStack.translate(0.0F, innerY1, 0.013F);
+        poseStack.scale(fontScale, -fontScale, fontScale);
+
+        float minPx = innerX0 / fontScale;
+        float maxPx = innerX1 / fontScale;
+        float totalHeightPx = innerH / fontScale;
+        float spanPx = maxPx - minPx;
+        Matrix4f textPose = poseStack.last().pose();
+
+        int maxLanes = fullScreenMode ? ScreenDanmakuManager.FULL_SCREEN_LANES : ScreenDanmakuManager.HALF_SCREEN_LANES;
+
+        for (ScreenDanmakuManager.RenderBullet b : bullets) {
+            // Before video finishes buffering, only display in-game player chat danmaku
+            if (!videoActive && !b.playerSent()) {
+                continue;
+            }
+            String text = b.text();
+            if (text == null || text.isEmpty()) {
+                continue;
+            }
+            int fullTextW = this.font.width(text);
+            if (fullTextW <= 0) {
+                continue;
+            }
+
+            int lane = fullScreenMode ? b.laneFull() : b.laneHalf();
+            lane = Mth.clamp(lane, 0, Math.max(0, maxLanes - 1));
+
+            float py;
+            float rawX;
+            if (b.kind() == ScreenDanmakuManager.BulletKind.BOTTOM) {
+                py = totalHeightPx - 14.0F - lane * rowStepPx;
+                rawX = -fullTextW * 0.5F;
+            } else if (b.kind() == ScreenDanmakuManager.BulletKind.TOP) {
+                py = 4.0F + lane * rowStepPx;
+                rawX = -fullTextW * 0.5F;
+            } else {
+                py = 4.0F + lane * rowStepPx;
+                rawX = maxPx - b.progress() * (spanPx + fullTextW);
+            }
+
+            if (py < 0.0F || py + 9.0F > totalHeightPx) {
+                continue;
+            }
+
+            int bulletAlpha = b.playerSent() ? Math.max(alpha, 235) : alpha;
+            int argb = (bulletAlpha << 24) | (b.rgbColor() & 0xFFFFFF);
+            int bgColor = b.playerSent() ? 0x55102030 : 0;
+
+            drawClippedBulletString(text, rawX, py, minPx, maxPx, fullTextW, argb, bgColor, textPose, bufferSource);
+        }
+
+        poseStack.popPose();
+    }
+
+    private void drawClippedBulletString(String text, float rawX, float py, float minPx, float maxPx,
+                                         int fullTextW, int argbColor, int bgColor,
+                                         Matrix4f textPose, MultiBufferSource bufferSource) {
+        if (rawX >= maxPx || rawX + fullTextW <= minPx) {
+            return;
+        }
+
+        // Fast path when entire bullet lies inside [minPx, maxPx]
+        if (rawX >= minPx && rawX + fullTextW <= maxPx) {
+            this.font.drawInBatch(text, rawX, py, argbColor, true,
+                    textPose, bufferSource, Font.DisplayMode.NORMAL, bgColor, LightTexture.FULL_BRIGHT);
+            return;
+        }
+
+        // Left-edge codepoint clipping when bullet is exiting into the left bezel
+        int startIdx = 0;
+        float drawX = rawX;
+        int len = text.length();
+        if (drawX < minPx) {
+            while (startIdx < len) {
+                int cp = text.codePointAt(startIdx);
+                int charCount = Character.charCount(cp);
+                String chStr = text.substring(startIdx, startIdx + charCount);
+                int cw = this.font.width(chStr);
+                if (drawX + cw > minPx + 1.0F) {
+                    // Wait until this glyph's left edge enters >= minPx - 2px (the 3D steel bezel overlaps 2px cleanly!)
+                    if (drawX >= minPx - 3.0F) {
+                        break;
+                    }
+                    drawX += cw;
+                    startIdx += charCount;
+                    break;
+                }
+                drawX += cw;
+                startIdx += charCount;
+            }
+        }
+
+        if (startIdx >= len || drawX >= maxPx) {
+            return;
+        }
+
+        String visible = text.substring(startIdx);
+        int availRightWidth = (int) Math.floor(maxPx - drawX + 2.0F);
+        if (availRightWidth <= 2) {
+            return;
+        }
+        if (this.font.width(visible) > availRightWidth) {
+            visible = this.font.plainSubstrByWidth(visible, availRightWidth);
+        }
+        if (!visible.isEmpty()) {
+            this.font.drawInBatch(visible, drawX, py, argbColor, true,
+                    textPose, bufferSource, Font.DisplayMode.NORMAL, bgColor, LightTexture.FULL_BRIGHT);
+        }
     }
 
     private void renderCenteredOverlayText(PoseStack poseStack, MultiBufferSource bufferSource,

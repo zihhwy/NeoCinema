@@ -1,6 +1,7 @@
 package com.neocinema.client.gui;
 
 import com.neocinema.client.ClientCinemaManager;
+import com.neocinema.client.danmaku.ScreenDanmakuManager;
 import com.neocinema.client.video.ClientBiliAuthManager;
 import com.neocinema.command.CinemaCommand;
 import com.neocinema.config.NeoCinemaConfig;
@@ -15,6 +16,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.Mth;
 import net.neoforged.neoforge.network.PacketDistributor;
+import org.lwjgl.glfw.GLFW;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -25,14 +27,24 @@ import java.util.Locale;
  * Features:
  * - In-game Bilibili Official QR Code Login modal (unlocks 1080P / 1080P60 / 4K without Chromium!)
  * - Server-Wide Shared HD Toggle ("服主全服共享高清开关")
+ * - Bilibili VOD/Bangumi/Live Danmaku mode switcher (半屏防挡字幕 / 满屏 / 关闭) + Multiplayer Live Danmaku sender bar
  * - Resolution Quality Switcher (720P / 1080P / 原画4K)
  * - VOD & Live Broadcasts, Synchronized Speed (0.5x ~ 2.0x), Local File Browser, 3D Screen & Spatial Audio
  */
 public class CinemaControlScreen extends Screen {
     private static final int PANEL_W = 376;
-    private static final int PANEL_H = 242;
+    private static final int PANEL_H = 268;
     private static final float[] SPEED_PRESETS = {0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f};
     private static final String[] QUALITY_TIERS = {"1080P", "4K", "720P"};
+    private static final String[] DANMAKU_MODES = {"HALF", "FULL", "OFF"};
+
+    private static final int[] DANMAKU_COLOR_VALUES = {
+            0xFFFFFF, 0x55EEFF, 0xFFE055, 0xFF88DD, 0x66FF88, 0xFF6666
+    };
+    private static final String[] DANMAKU_COLOR_LABELS = {
+            "§f●纯白", "§b●天蓝", "§e●亮黄", "§d●粉紫", "§a●翠绿", "§c●赤红"
+    };
+    private static int selectedDanmakuColorIdx = 1;
 
     private final BlockPos screenPos;
     private CinemaPlaybackState state;
@@ -42,9 +54,10 @@ public class CinemaControlScreen extends Screen {
     private Button browseFilesBtn;
     private Button refreshFilesBtn;
     private Button qualityBtn;
+    private Button danmakuModeBtn;
     private Button biliModalToggleBtn;
 
-    // Main transport & config buttons
+    // Main transport, geometry, audio & live danmaku controls
     private final List<Button> mainBodyButtons = new ArrayList<>();
     private Button playPauseBtn;
     private Button stepBackBtn;
@@ -53,6 +66,9 @@ public class CinemaControlScreen extends Screen {
     private Button speedBtn;
     private Button loopBtn;
     private Button aspectBtn;
+    private Button danmakuColorBtn;
+    private EditBox danmakuInput;
+    private Button sendDanmakuBtn;
 
     // Bilibili QR Login & Server-Share Modal buttons
     private final List<Button> biliModalButtons = new ArrayList<>();
@@ -64,7 +80,7 @@ public class CinemaControlScreen extends Screen {
     private boolean showingFilePicker = false;
     private boolean showingBiliModal = false;
     private int fileScrollOffset = 0;
-    private static final int VISIBLE_FILE_ROWS = 6;
+    private static final int VISIBLE_FILE_ROWS = 7;
 
     private int panelLeft;
     private int panelTop;
@@ -109,13 +125,13 @@ public class CinemaControlScreen extends Screen {
         this.panelTop = (this.height - PANEL_H) / 2;
 
         int x = panelLeft + 14;
-        int y = panelTop + 28;
+        int y = panelTop + 26;
 
         // Row 1: URL / Live Room / Local File Input Box + Play Button (total inner width = 348)
         String prevText = this.sourceInput != null ? this.sourceInput.getValue() : this.state.rawInput();
         this.sourceInput = new EditBox(this.font, x, y, 266, 20, Component.literal("视频/直播链接或本地文件"));
         this.sourceInput.setMaxLength(2048);
-        this.sourceInput.setHint(Component.literal("§8支持 B站/油管视频与直播间 / 直链 / local:文件名"));
+        this.sourceInput.setHint(Component.literal("§8支持 B站视频/电影/直播(含弹幕) / 油管 / 直链 / local:文件"));
         this.sourceInput.setValue(prevText);
         this.addRenderableWidget(this.sourceInput);
 
@@ -129,19 +145,19 @@ public class CinemaControlScreen extends Screen {
             }
         }).bounds(x + 272, y, 76, 20).build());
 
-        // Row 2: Local File Browser + Refresh + Quality Tier + Bilibili QR HD Login (348px)
-        y += 25;
+        // Row 2: Local Files (92) + Refresh (32) + Quality (64) + Danmaku Mode (68) + Bili QR HD (80) => 348px
+        y += 24;
         this.browseFilesBtn = this.addRenderableWidget(Button.builder(Component.empty(), btn -> {
             this.showingFilePicker = !this.showingFilePicker;
             if (this.showingFilePicker) {
                 this.showingBiliModal = false;
             }
             refreshButtonLabels();
-        }).bounds(x, y, 134, 18).build());
+        }).bounds(x, y, 92, 18).build());
 
         this.refreshFilesBtn = this.addRenderableWidget(Button.builder(Component.literal("刷新"), btn ->
                 PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.requestLocalFiles(screenPos))
-        ).bounds(x + 137, y, 36, 18).build());
+        ).bounds(x + 95, y, 32, 18).build());
 
         this.qualityBtn = this.addRenderableWidget(Button.builder(Component.empty(), btn -> {
             String nextTier = nextQualityTier(NeoCinemaConfig.CLIENT.preferredQuality.get());
@@ -149,7 +165,14 @@ public class CinemaControlScreen extends Screen {
             NeoCinemaConfig.CLIENT.preferredQuality.save();
             ClientCinemaManager.INSTANCE.reloadAllActiveStreams();
             refreshButtonLabels();
-        }).bounds(x + 176, y, 74, 18).build());
+        }).bounds(x + 130, y, 64, 18).build());
+
+        this.danmakuModeBtn = this.addRenderableWidget(Button.builder(Component.empty(), btn -> {
+            String nextDm = nextDanmakuMode(NeoCinemaConfig.CLIENT.danmakuMode.get());
+            NeoCinemaConfig.CLIENT.danmakuMode.set(nextDm);
+            NeoCinemaConfig.CLIENT.danmakuMode.save();
+            refreshButtonLabels();
+        }).bounds(x + 197, y, 68, 18).build());
 
         this.biliModalToggleBtn = this.addRenderableWidget(Button.builder(Component.empty(), btn -> {
             this.showingBiliModal = !this.showingBiliModal;
@@ -164,14 +187,14 @@ public class CinemaControlScreen extends Screen {
                 }
             }
             refreshButtonLabels();
-        }).bounds(x + 253, y, 95, 18).build());
+        }).bounds(x + 268, y, 80, 18).build());
 
         this.seekBarX = x;
-        this.seekBarY = panelTop + 96;
+        this.seekBarY = panelTop + 92;
         this.seekBarW = PANEL_W - 28;
 
         // --- Main Body Controls (hidden when File Picker or Bilibili QR Modal is open) ---
-        int transportY = panelTop + 116;
+        int transportY = panelTop + 110;
         this.playPauseBtn = addMainBtn(Button.builder(Component.empty(), btn ->
                 PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.togglePlayPause(screenPos))
         ).bounds(x, transportY, 62, 20).build());
@@ -209,7 +232,7 @@ public class CinemaControlScreen extends Screen {
         }).bounds(x + 275, transportY, 73, 20).build());
 
         // Screen Size & Aspect Row
-        int geomY = panelTop + 152;
+        int geomY = panelTop + 141;
         addMainBtn(Button.builder(Component.literal("宽 -"), btn ->
                 PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.updateScreen(
                         screenPos, Math.max(1, state.screenWidth() - 1), state.screenHeight(), state.keepAspectRatio()))
@@ -236,7 +259,7 @@ public class CinemaControlScreen extends Screen {
         ).bounds(x + 252, geomY, 96, 20).build());
 
         // Audio Volume & Range Row
-        int audioY = panelTop + 186;
+        int audioY = panelTop + 172;
         addMainBtn(Button.builder(Component.literal("音量 -"), btn ->
                 PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.updateAudioLoop(
                         screenPos, Mth.clamp(Math.round((state.volume() - 0.1f) * 10f) / 10f, 0.0f, 2.0f), state.audioRange(), state.loop()))
@@ -260,9 +283,26 @@ public class CinemaControlScreen extends Screen {
         addMainBtn(Button.builder(Component.literal("关闭"), btn -> onClose())
                 .bounds(x + 308, audioY, 40, 20).build());
 
+        // Real-Time Multiplayer Danmaku Input Row (open to all players!)
+        int dmY = panelTop + 204;
+        this.danmakuColorBtn = addMainBtn(Button.builder(Component.empty(), btn -> {
+            selectedDanmakuColorIdx = (selectedDanmakuColorIdx + 1) % DANMAKU_COLOR_VALUES.length;
+            refreshButtonLabels();
+        }).bounds(x, dmY, 46, 20).build());
+
+        String prevDm = this.danmakuInput != null ? this.danmakuInput.getValue() : "";
+        this.danmakuInput = new EditBox(this.font, x + 50, dmY, 226, 20, Component.literal("发送实时弹幕"));
+        this.danmakuInput.setMaxLength(64);
+        this.danmakuInput.setHint(Component.literal("§8输入实时弹幕吐槽，按回车发射上大银幕..."));
+        this.danmakuInput.setValue(prevDm);
+        this.addRenderableWidget(this.danmakuInput);
+
+        this.sendDanmakuBtn = addMainBtn(Button.builder(Component.literal("§b💬发弹幕"), btn -> submitPlayerDanmaku())
+                .bounds(x + 280, dmY, 68, 20).build());
+
         // --- Bilibili QR Login & Server-Share Modal Controls ---
         int rx = x + 140;
-        int my = panelTop + 148;
+        int my = panelTop + 154;
         this.qrRefreshBtn = addBiliBtn(Button.builder(Component.literal("🔄 获取/刷新二维码"), btn -> {
             ClientBiliAuthManager.startNewQrLogin();
             refreshButtonLabels();
@@ -275,10 +315,8 @@ public class CinemaControlScreen extends Screen {
 
         this.serverShareToggleBtn = addBiliBtn(Button.builder(Component.empty(), btn -> {
             if (ClientBiliAuthManager.isServerSharedActive()) {
-                // Turn OFF server-wide shared credential
                 PacketDistributor.sendToServer(new ModNetwork.UpdateSharedBiliCredentialPayload(false, "", "", ""));
             } else if (ClientBiliAuthManager.hasLocalLogin()) {
-                // Turn ON server-wide shared credential using current scanned local account!
                 PacketDistributor.sendToServer(new ModNetwork.UpdateSharedBiliCredentialPayload(
                         true,
                         ClientBiliAuthManager.getLocalAccountName(),
@@ -286,14 +324,23 @@ public class CinemaControlScreen extends Screen {
                         ClientBiliAuthManager.getLocalCookie()
                 ));
             }
-        }).bounds(rx, my + 24, 202, 20).build());
+        }).bounds(rx, my + 25, 202, 20).build());
 
         this.closeBiliModalBtn = addBiliBtn(Button.builder(Component.literal("← 返回放映控制台"), btn -> {
             this.showingBiliModal = false;
             refreshButtonLabels();
-        }).bounds(rx, my + 48, 202, 20).build());
+        }).bounds(rx, my + 50, 202, 20).build());
 
         refreshButtonLabels();
+    }
+
+    private void submitPlayerDanmaku() {
+        if (this.danmakuInput == null) return;
+        String msg = this.danmakuInput.getValue().trim();
+        if (msg.isEmpty()) return;
+        int rgb = DANMAKU_COLOR_VALUES[selectedDanmakuColorIdx % DANMAKU_COLOR_VALUES.length];
+        PacketDistributor.sendToServer(new ModNetwork.SendDanmakuPayload(screenPos, msg, rgb));
+        this.danmakuInput.setValue("");
     }
 
     private Button addMainBtn(Button b) {
@@ -313,6 +360,15 @@ public class CinemaControlScreen extends Screen {
             }
         }
         return "1080P";
+    }
+
+    private static String nextDanmakuMode(String current) {
+        for (int i = 0; i < DANMAKU_MODES.length; i++) {
+            if (DANMAKU_MODES[i].equalsIgnoreCase(current)) {
+                return DANMAKU_MODES[(i + 1) % DANMAKU_MODES.length];
+            }
+        }
+        return "HALF";
     }
 
     private static float nextSpeedPreset(float current) {
@@ -335,6 +391,9 @@ public class CinemaControlScreen extends Screen {
         boolean mainVisible = !showingFilePicker && !showingBiliModal;
         for (Button b : mainBodyButtons) {
             b.visible = mainVisible;
+        }
+        if (danmakuInput != null) {
+            danmakuInput.visible = mainVisible;
         }
         for (Button b : biliModalButtons) {
             b.visible = showingBiliModal;
@@ -370,7 +429,7 @@ public class CinemaControlScreen extends Screen {
             aspectBtn.setMessage(Component.literal(state.keepAspectRatio() ? "比例: 保持原比" : "比例: 铺满幕布"));
         }
         if (browseFilesBtn != null) {
-            String arrow = showingFilePicker ? "▲ 收起本地列表" : ("▼ 本地视频 (" + localFiles.size() + ")");
+            String arrow = showingFilePicker ? "▲ 收起列表" : ("▼ 本地(" + localFiles.size() + ")");
             browseFilesBtn.setMessage(Component.literal(arrow));
         }
         if (qualityBtn != null) {
@@ -378,10 +437,19 @@ public class CinemaControlScreen extends Screen {
             String label = "4K".equalsIgnoreCase(q) ? "§d原画4K" : ("720P".equalsIgnoreCase(q) ? "§7720P" : "§b1080P");
             qualityBtn.setMessage(Component.literal("画质:" + label));
         }
+        if (danmakuModeBtn != null) {
+            String dm = NeoCinemaConfig.CLIENT.danmakuMode.get();
+            String dmLabel = "OFF".equalsIgnoreCase(dm) ? "§7关" : ("FULL".equalsIgnoreCase(dm) ? "§e满屏" : "§a半屏");
+            danmakuModeBtn.setMessage(Component.literal("弹幕:" + dmLabel));
+        }
+        if (danmakuColorBtn != null) {
+            danmakuColorBtn.setMessage(Component.literal(DANMAKU_COLOR_LABELS[selectedDanmakuColorIdx % DANMAKU_COLOR_LABELS.length]));
+        }
         if (biliModalToggleBtn != null) {
-            biliModalToggleBtn.setMessage(Component.literal(
-                    showingBiliModal ? "▲ 收起B站登录" : ClientBiliAuthManager.getShortBadgeText()
-            ));
+            String badge = ClientBiliAuthManager.hasLocalLogin()
+                    ? "§a📱B站已登"
+                    : (ClientBiliAuthManager.isServerSharedActive() ? "§b📱全服高清" : "§e📱B站扫码");
+            biliModalToggleBtn.setMessage(Component.literal(showingBiliModal ? "▲ 收起登录" : badge));
         }
         if (localLogoutBtn != null) {
             localLogoutBtn.active = ClientBiliAuthManager.hasLocalLogin();
@@ -412,10 +480,10 @@ public class CinemaControlScreen extends Screen {
         g.fill(panelLeft - 2, panelTop - 2, panelLeft + PANEL_W + 2, panelTop + PANEL_H + 2, 0xFF334455);
         g.fill(panelLeft, panelTop, panelLeft + PANEL_W, panelTop + PANEL_H, 0xF012151C);
 
-        g.drawString(this.font, "§b§l🎬 NeoCinema 多人同步放映台", panelLeft + 14, panelTop + 10, 0xFFFFFF, false);
+        g.drawString(this.font, "§b§l🎬 NeoCinema 多人同步放映台", panelLeft + 14, panelTop + 9, 0xFFFFFF, false);
         long rtt = ClientClockSync.getBestRttMs();
         String syncBadge = rtt >= 0 ? ("§a● 时钟已同步 (" + rtt + "ms)") : "§e● 正在校准时钟";
-        g.drawString(this.font, syncBadge, panelLeft + PANEL_W - 14 - this.font.width(syncBadge), panelTop + 10, 0xFFFFFF, false);
+        g.drawString(this.font, syncBadge, panelLeft + PANEL_W - 14 - this.font.width(syncBadge), panelTop + 9, 0xFFFFFF, false);
 
         super.render(g, mouseX, mouseY, partialTick);
 
@@ -430,17 +498,16 @@ public class CinemaControlScreen extends Screen {
 
     private void renderBiliLoginModal(GuiGraphics g) {
         int boxX = panelLeft + 14;
-        int boxY = panelTop + 76;
+        int boxY = panelTop + 74;
         int boxW = PANEL_W - 28;
-        int boxH = 154;
+        int boxH = 176;
 
         g.fill(boxX - 1, boxY - 1, boxX + boxW + 1, boxY + boxH + 1, 0xFF4477AA);
         g.fill(boxX, boxY, boxX + boxW, boxY + boxH, 0xFA141923);
 
-        // Left QR Card (126 x 126 crisp white quiet-zone box)
         int qrCardSize = 126;
         int qrCardX = boxX + 6;
-        int qrCardY = boxY + 14;
+        int qrCardY = boxY + 24;
         g.fill(qrCardX - 1, qrCardY - 1, qrCardX + qrCardSize + 1, qrCardY + qrCardSize + 1, 0xFF2B3B4E);
         g.fill(qrCardX, qrCardY, qrCardX + qrCardSize, qrCardY + qrCardSize, 0xFFFFFFFF);
 
@@ -463,7 +530,6 @@ public class CinemaControlScreen extends Screen {
                 }
             }
         } else {
-            // Logged-in checkmark or loading hint inside QR card
             g.fill(qrCardX + 2, qrCardY + 2, qrCardX + qrCardSize - 2, qrCardY + qrCardSize - 2, 0xFF1C2432);
             if (ClientBiliAuthManager.hasLocalLogin()) {
                 g.drawCenteredString(this.font, "§a§l✔ 本机已登录", qrCardX + qrCardSize / 2, qrCardY + 46, 0xFFFFFF);
@@ -473,23 +539,22 @@ public class CinemaControlScreen extends Screen {
             }
         }
 
-        // Right Status Info Column
         int rx = boxX + 140;
         int maxTextW = boxW - 146;
-        g.drawString(this.font, "§b§l📱 B站扫码解锁 1080P60 / 4K 超清", rx, boxY + 8, 0xFFFFFF, false);
+        g.drawString(this.font, "§b§l📱 B站扫码解锁 1080P60 / 4K 超清", rx, boxY + 10, 0xFFFFFF, false);
 
         String qrMsg = this.font.plainSubstrByWidth(ClientBiliAuthManager.getQrStatusMessage(), maxTextW);
-        g.drawString(this.font, qrMsg, rx, boxY + 23, 0xFFDD77, false);
+        g.drawString(this.font, qrMsg, rx, boxY + 26, 0xFFDD77, false);
 
         String localInfo = ClientBiliAuthManager.hasLocalLogin()
                 ? ("§a● 本机: §f" + ClientBiliAuthManager.getLocalAccountName() + " §7[" + ClientBiliAuthManager.getLocalVipLabel() + "]")
                 : "§7○ 本机: 未登录 (默认游客低清)";
-        g.drawString(this.font, this.font.plainSubstrByWidth(localInfo, maxTextW), rx, boxY + 39, 0xFFFFFF, false);
+        g.drawString(this.font, this.font.plainSubstrByWidth(localInfo, maxTextW), rx, boxY + 43, 0xFFFFFF, false);
 
         String sharedInfo = ClientBiliAuthManager.isServerSharedActive()
                 ? ("§b● 全服共享: §a生效中 §7(" + ClientBiliAuthManager.getServerSharedAccountName() + ")")
                 : "§7○ 全服共享: 未开启 (OP扫码后可一键开启)";
-        g.drawString(this.font, this.font.plainSubstrByWidth(sharedInfo, maxTextW), rx, boxY + 53, 0xFFFFFF, false);
+        g.drawString(this.font, this.font.plainSubstrByWidth(sharedInfo, maxTextW), rx, boxY + 58, 0xFFFFFF, false);
     }
 
     private void renderPlaybackDetails(GuiGraphics g, int mouseX, int mouseY) {
@@ -514,15 +579,15 @@ public class CinemaControlScreen extends Screen {
                 statusColor = state.playing() ? 0x77FF99 : 0xFFCC66;
             }
         } else {
-            statusLine = "当前空闲 — 支持 B站1080P60/4K、直播间、直链及本地文件";
+            statusLine = "当前空闲 — 支持 B站视频/电影/直播原版弹幕及联机实时弹幕";
             statusColor = 0x8899AA;
         }
         String clippedStatus = this.font.plainSubstrByWidth(statusLine, PANEL_W - 28);
-        g.drawString(this.font, clippedStatus, x, panelTop + 79, statusColor, false);
+        g.drawString(this.font, clippedStatus, x, panelTop + 76, statusColor, false);
 
         if (state.live()) {
             g.fill(seekBarX, seekBarY, seekBarX + seekBarW, seekBarY + SEEK_BAR_H, state.playing() ? 0xFF7A1C24 : 0xFF3A2E28);
-            String liveText = state.playing() ? "🔴 LIVE 实时直播流同步播放中" : "⏸ LIVE 直播已暂停（点“追上实时”恢复最新画面）";
+            String liveText = state.playing() ? "🔴 LIVE 实时直播流与弹幕同步播放中" : "⏸ LIVE 直播已暂停（点“追上实时”恢复最新画面）";
             g.drawCenteredString(this.font, liveText, seekBarX + seekBarW / 2, seekBarY + 1, 0xFFFFFF);
         } else {
             long curMs = state.computePositionMs(ClientClockSync.estimatedServerTimeMs());
@@ -542,27 +607,31 @@ public class CinemaControlScreen extends Screen {
                 long hoverMs = Math.round(durMs * hoverRatio);
                 g.fill(mouseX - 1, seekBarY - 1, mouseX + 1, seekBarY + SEEK_BAR_H + 1, 0xFFFFFFFF);
                 String tip = "点击同步跳转至 " + CinemaCommand.formatTime(hoverMs);
-                g.drawString(this.font, tip, seekBarX + seekBarW - this.font.width(tip), panelTop + 79, 0x66DDFF, false);
+                g.drawString(this.font, tip, seekBarX + seekBarW - this.font.width(tip), panelTop + 76, 0x66DDFF, false);
             }
 
             String timeText = CinemaCommand.formatTime(curMs) + " / " + (durMs > 0L ? CinemaCommand.formatTime(durMs) : "未知时长");
             g.drawCenteredString(this.font, timeText, seekBarX + seekBarW / 2, seekBarY + 1, 0xFFFFFF);
         }
 
-        int geomY = panelTop + 158;
+        int geomY = panelTop + 147;
         g.drawCenteredString(this.font, state.screenWidth() + "格", x + 59, geomY, 0xFFFFFF);
         g.drawCenteredString(this.font, state.screenHeight() + "格", x + 185, geomY, 0xFFFFFF);
 
-        int audioY = panelTop + 192;
+        int audioY = panelTop + 178;
         g.drawCenteredString(this.font, Math.round(state.volume() * 100) + "%", x + 71, audioY, 0xFFFFFF);
         g.drawCenteredString(this.font, state.audioRange() + "格", x + 228, audioY, 0xFFFFFF);
 
-        g.drawString(this.font, "§8提示: 点右上“📱B站扫码超清”可解锁 1080P60/4K 并支持服主一键共享全服高清", x, panelTop + 220, 0x888888, false);
+        int loadedDm = ScreenDanmakuManager.INSTANCE.getLoadedVodCount(screenPos);
+        String footer = loadedDm > 0
+                ? ("§7已同步加载 B站弹幕 §b" + loadedDm + " §7条 · 聊天栏输入 §f/cinema dm <内容> §7也可随时发弹幕")
+                : "§8提示: 点上方“弹幕:半屏”可防遮挡字幕 · 聊天栏用 /cinema dm <内容> 可快捷发弹幕";
+        g.drawString(this.font, this.font.plainSubstrByWidth(footer, PANEL_W - 28), x, panelTop + 232, 0x888888, false);
     }
 
     private void renderFilePickerOverlay(GuiGraphics g, int mouseX, int mouseY) {
         int listX = panelLeft + 14;
-        int listY = panelTop + 76;
+        int listY = panelTop + 74;
         int listW = PANEL_W - 28;
         int rowH = 22;
         int listH = VISIBLE_FILE_ROWS * rowH + 8;
@@ -571,9 +640,9 @@ public class CinemaControlScreen extends Screen {
         g.fill(listX, listY, listX + listW, listY + listH, 0xFA161B24);
 
         if (localFiles.isEmpty()) {
-            g.drawCenteredString(this.font, "§e服务端 cinema_videos 目录暂无视频文件", listX + listW / 2, listY + 46, 0xFFFFFF);
+            g.drawCenteredString(this.font, "§e服务端 cinema_videos 目录暂无视频文件", listX + listW / 2, listY + 56, 0xFFFFFF);
             g.drawCenteredString(this.font, "§7将 .mp4 / .mkv / .webm 放入服务端 cinema_videos 文件夹后点“刷新”",
-                    listX + listW / 2, listY + 64, 0xAAAAAA);
+                    listX + listW / 2, listY + 74, 0xAAAAAA);
             return;
         }
 
@@ -600,6 +669,16 @@ public class CinemaControlScreen extends Screen {
     }
 
     @Override
+    public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+        if ((keyCode == GLFW.GLFW_KEY_ENTER || keyCode == GLFW.GLFW_KEY_KP_ENTER)
+                && danmakuInput != null && danmakuInput.visible && danmakuInput.isFocused()) {
+            submitPlayerDanmaku();
+            return true;
+        }
+        return super.keyPressed(keyCode, scanCode, modifiers);
+    }
+
+    @Override
     public boolean mouseClicked(double mouseX, double mouseY, int button) {
         if (button == 1 && speedBtn != null && speedBtn.visible && speedBtn.active && speedBtn.isMouseOver(mouseX, mouseY)) {
             PacketDistributor.sendToServer(ModNetwork.CinemaControlActionPayload.setSpeed(screenPos, 1.0f));
@@ -608,7 +687,7 @@ public class CinemaControlScreen extends Screen {
         if (button == 0) {
             if (showingFilePicker) {
                 int listX = panelLeft + 14;
-                int listY = panelTop + 76;
+                int listY = panelTop + 74;
                 int listW = PANEL_W - 28;
                 int rowH = 22;
                 for (int i = 0; i < VISIBLE_FILE_ROWS; i++) {
