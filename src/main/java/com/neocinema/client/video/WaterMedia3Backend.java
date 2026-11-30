@@ -139,6 +139,8 @@ public final class WaterMedia3Backend {
         private volatile long requestId;
         private volatile AudioContext activeAudio;
         private volatile boolean pendingInitialSeek;
+        private volatile boolean preparingPausedFrame;
+        private volatile boolean pausedFrameDecoded;
         private ExternalGlTexture wrapperTexture;
         private ResourceLocation textureLocation;
 
@@ -258,7 +260,12 @@ public final class WaterMedia3Backend {
                 if (!isOpenRequested(request) || audio.revision != CinemaAudioOutput.revision()) {
                     return;
                 }
-                boolean started = state.playing() && !seekOnReady ? candidate.start() : candidate.startPaused();
+                boolean previewPausedFrame = !state.playing();
+                if (previewPausedFrame) {
+                    // A player started paused can seek without ever presenting the first video frame.
+                    candidate.mute(true);
+                }
+                boolean started = previewPausedFrame || !seekOnReady ? candidate.start() : candidate.startPaused();
                 if (!started) {
                     failOpen(request, "无法启动视频播放器");
                     return;
@@ -270,6 +277,8 @@ public final class WaterMedia3Backend {
                     }
                     activeAudio = audio;
                     pendingInitialSeek = seekOnReady;
+                    preparingPausedFrame = previewPausedFrame;
+                    pausedFrameDecoded = false;
                     reportedDuration = false;
                     reportedLive = state.live();
                     currentAppliedSpeed = appliedSpeed;
@@ -331,7 +340,7 @@ public final class WaterMedia3Backend {
 
             // Update 3D OpenAL multi-speaker positions, L/R/M channels & wall-occlusion filters every 2 ticks (10Hz)
             spatialThrottle++;
-            if (spatialThrottle >= 2 && emitters != null && !emitters.isEmpty()
+            if (!preparingPausedFrame && spatialThrottle >= 2 && emitters != null && !emitters.isEmpty()
                     && spatialTaskInFlight.compareAndSet(false, true)) {
                 spatialThrottle = 0;
                 this.executor.execute(() -> {
@@ -369,7 +378,7 @@ public final class WaterMedia3Backend {
         private void applySpatialEmitters(MediaPlayer mp, List<SoundOcclusionHelper.EmitterState> emitters) {
             AudioContext audio = activeAudio;
             if (disposed.get() || currentPlayer() != mp || audio == null || !audio.isCurrent()
-                    || !mp.spatial() || emitters.isEmpty()) {
+                    || preparingPausedFrame || !mp.spatial() || emitters.isEmpty()) {
                 return;
             }
             List<ALEngine.Sink> currentSinks = mp.sinks();
@@ -583,11 +592,23 @@ public final class WaterMedia3Backend {
                     }
                     lastBufferOrSeekWallMs = nowWall;
                     pendingInitialSeek = false;
-                    mp.pause(!state.playing());
+                    if (!preparingPausedFrame) {
+                        mp.pause(!state.playing());
+                    }
                     return;
                 } else {
                     return;
                 }
+            }
+
+            if (preparingPausedFrame) {
+                if (!state.playing() && !pausedFrameDecoded) {
+                    return;
+                }
+                mp.pause(!state.playing());
+                mp.mute(false);
+                preparingPausedFrame = false;
+                return;
             }
 
             if (!isLive) {
@@ -709,6 +730,12 @@ public final class WaterMedia3Backend {
             if (texId == MediaPlayer.NO_TEXTURE || texId <= 0L) {
                 return null;
             }
+            if (preparingPausedFrame) {
+                if (!mp.waiting() && !mp.loading() && !mp.buffering()) {
+                    pausedFrameDecoded = true;
+                }
+                return null;
+            }
             if (wrapperTexture == null || textureLocation == null) {
                 wrapperTexture = new ExternalGlTexture();
                 ResourceLocation loc = ResourceLocation.fromNamespaceAndPath(
@@ -746,6 +773,8 @@ public final class WaterMedia3Backend {
             activeAudio = null;
             opening = false;
             pendingInitialSeek = false;
+            preparingPausedFrame = false;
+            pausedFrameDecoded = false;
             if (old != null) {
                 executor.execute(() -> {
                     try {
