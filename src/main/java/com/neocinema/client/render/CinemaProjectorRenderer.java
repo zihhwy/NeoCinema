@@ -2,6 +2,7 @@ package com.neocinema.client.render;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
+import com.neocinema.NeoCinemaMod;
 import com.neocinema.block.CinemaProjectorBlock;
 import com.neocinema.block.CinemaProjectorBlockEntity;
 import com.neocinema.block.CinemaScreenBlock;
@@ -16,14 +17,22 @@ import net.minecraft.client.renderer.blockentity.BlockEntityRenderer;
 import net.minecraft.client.renderer.blockentity.BlockEntityRendererProvider;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.tags.TagKey;
 import net.minecraft.util.Mth;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.CollisionContext;
+import net.minecraft.world.phys.shapes.Shapes;
+import net.minecraft.world.phys.shapes.VoxelShape;
 import org.jetbrains.annotations.Nullable;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
@@ -32,9 +41,8 @@ import java.util.Map;
 import java.util.WeakHashMap;
 
 public final class CinemaProjectorRenderer implements BlockEntityRenderer<CinemaProjectorBlockEntity> {
-    private static final double APERTURE = 0.075;
-    private static final float[] FAN_EDGES = {0.0F, 0.22F, 0.5F, 0.78F, 1.0F};
-    private static final float[] FAN_FALLOFF = {0.0F, 0.6F, 1.0F, 0.6F, 0.0F};
+    private static final TagKey<Block> PROJECTION_TRANSPARENT = TagKey.create(Registries.BLOCK,
+            ResourceLocation.fromNamespaceAndPath(NeoCinemaMod.MOD_ID, "projection_transparent"));
     private final Map<CinemaProjectorBlockEntity, Occlusion> occlusionCache = new WeakHashMap<>();
 
     public CinemaProjectorRenderer(BlockEntityRendererProvider.Context context) {
@@ -95,15 +103,9 @@ public final class CinemaProjectorRenderer implements BlockEntityRenderer<Cinema
         VertexConsumer light = buffers.getBuffer(CinemaRenderTypes.PROJECTION_LIGHT);
         Matrix4f pose = poses.last().pose();
 
-        // Crossed layers fill the volume from the side, above, and below with softly feathered edges.
+        CinemaProjectorVolume.queue(projectorPos, lens, bottomLeft, right, up, screenFacing, end, haze);
         Projection projection = new Projection(lens.subtract(origin), bottomLeft.subtract(origin), right, up,
-                Vec3.atLowerCornerOf(projectorFacing.getCounterClockWise().getNormal()).scale(APERTURE));
-        for (int layer = -1; layer <= 1; layer++) {
-            float cross = 0.5F + layer * 0.23F;
-            float opacity = haze * (layer == 0 ? 0.034F : 0.020F);
-            drawFan(light, pose, projection, cross, end, opacity, false);
-            drawFan(light, pose, projection, cross, end, opacity, true);
-        }
+                right.normalize().scale(CinemaProjectorVolume.APERTURE));
 
         Vector3f viewLeft = camera.getLeftVector();
         Vector3f viewUp = camera.getUpVector();
@@ -124,54 +126,27 @@ public final class CinemaProjectorRenderer implements BlockEntityRenderer<Cinema
             return cached.length;
         }
 
-        float end = unobstructedFraction(level, lens, bottomLeft.add(right.scale(0.5)).add(up.scale(0.5)));
-        for (int x = 0; x <= 1; x++) {
-            for (int y = 0; y <= 1; y++) {
-                Vec3 corner = bottomLeft.add(right.scale(x)).add(up.scale(y));
-                end = Math.min(end, unobstructedFraction(level, lens, corner));
+        float end = 1.0F;
+        for (int x = 0; x <= 2; x++) {
+            for (int y = 0; y <= 2; y++) {
+                Vec3 target = bottomLeft.add(right.scale(x * 0.5)).add(up.scale(y * 0.5));
+                end = Math.min(end, unobstructedFraction(level, lens, target));
             }
         }
         occlusionCache.put(projector, new Occlusion(tick, lens, bottomLeft, right, up, end));
         return end;
     }
 
-    private static float unobstructedFraction(Level level, Vec3 lens, Vec3 target) {
+    static float unobstructedFraction(Level level, Vec3 lens, Vec3 target) {
         HitResult hit = level.clip(new ClipContext(lens, target, ClipContext.Block.COLLIDER,
-                ClipContext.Fluid.NONE, CollisionContext.empty()));
+                ClipContext.Fluid.NONE, CollisionContext.empty()) {
+            @Override
+            public VoxelShape getBlockShape(BlockState state, BlockGetter blocks, BlockPos pos) {
+                return state.is(PROJECTION_TRANSPARENT) ? Shapes.empty() : super.getBlockShape(state, blocks, pos);
+            }
+        });
         return hit.getType() == HitResult.Type.MISS ? 1.0F
                 : (float) (lens.distanceTo(hit.getLocation()) / lens.distanceTo(target));
-    }
-
-    private static void drawFan(VertexConsumer light, Matrix4f pose, Projection projection, float cross,
-                                float end, float opacity, boolean vertical) {
-        float shoulder = Math.min(0.20F, end * 0.42F);
-        float tail = end * 0.76F;
-        for (int edge = 0; edge < FAN_EDGES.length - 1; edge++) {
-            float u0 = FAN_EDGES[edge];
-            float u1 = FAN_EDGES[edge + 1];
-            float a0 = opacity * FAN_FALLOFF[edge];
-            float a1 = opacity * FAN_FALLOFF[edge + 1];
-            Vec3 start0 = projection.point(vertical ? cross : u0, vertical ? u0 : cross, 0.0);
-            Vec3 start1 = projection.point(vertical ? cross : u1, vertical ? u1 : cross, 0.0);
-            Vec3 finish0 = projection.point(vertical ? cross : u0, vertical ? u0 : cross, 1.0);
-            Vec3 finish1 = projection.point(vertical ? cross : u1, vertical ? u1 : cross, 1.0);
-            Vec3 shoulder0 = start0.lerp(finish0, shoulder);
-            Vec3 shoulder1 = start1.lerp(finish1, shoulder);
-            Vec3 tail0 = start0.lerp(finish0, tail);
-            Vec3 tail1 = start1.lerp(finish1, tail);
-            vertex(light, pose, start0, a0 * 0.3F);
-            vertex(light, pose, start1, a1 * 0.3F);
-            vertex(light, pose, shoulder1, a1);
-            vertex(light, pose, shoulder0, a0);
-            vertex(light, pose, shoulder0, a0);
-            vertex(light, pose, shoulder1, a1);
-            vertex(light, pose, tail1, a1 * 0.45F);
-            vertex(light, pose, tail0, a0 * 0.45F);
-            vertex(light, pose, tail0, a0 * 0.45F);
-            vertex(light, pose, tail1, a1 * 0.45F);
-            vertex(light, pose, start1.lerp(finish1, end), 0.0F);
-            vertex(light, pose, start0.lerp(finish0, end), 0.0F);
-        }
     }
 
     private static void drawDust(VertexConsumer light, Matrix4f pose, Projection projection, Vector3f viewLeft,
@@ -251,7 +226,8 @@ public final class CinemaProjectorRenderer implements BlockEntityRenderer<Cinema
 
     private record Projection(Vec3 lens, Vec3 corner, Vec3 right, Vec3 up, Vec3 lensRight) {
         Vec3 point(double u, double v, double t) {
-            Vec3 start = lens.add(lensRight.scale(2.0 * u - 1.0)).add(0.0, APERTURE * (2.0 * v - 1.0), 0.0);
+            Vec3 start = lens.add(lensRight.scale(2.0 * u - 1.0))
+                    .add(0.0, CinemaProjectorVolume.APERTURE * (2.0 * v - 1.0), 0.0);
             return start.lerp(corner.add(right.scale(u)).add(up.scale(v)), t);
         }
     }

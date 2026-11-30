@@ -1,0 +1,19 @@
+{
+  "vertex": "neocinema:projector_volume",
+  "fragment": "neocinema:projector_volume",
+  "samplers": [
+    { "name": "SceneDepth" }
+  ],
+  "uniforms": [
+    { "name": "ModelViewMat", "type": "matrix4x4", "count": 16, "values": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] },
+    { "name": "ProjMat", "type": "matrix4x4", "count": 16, "values": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] },
+    { "name": "InverseProjection", "type": "matrix4x4", "count": 16, "values": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] },
+    { "name": "LensPosition", "type": "float", "count": 3, "values": [0, 0, 0] },
+    { "name": "RightAxis", "type": "float", "count": 3, "values": [1, 0, 0] },
+    { "name": "ForwardAxis", "type": "float", "count": 3, "values": [0, 0, -1] },
+    { "name": "ScreenCenter", "type": "float", "count": 3, "values": [0, 0, 1] },
+    { "name": "BeamShape", "type": "float", "count": 4, "values": [1, 1, 0.075, 1] },
+    { "name": "ViewportSize", "type": "float", "count": 2, "values": [1, 1] },
+    { "name": "BeamStrength", "type": "float", "count": 1, "values": [1] }
+  ]
+}

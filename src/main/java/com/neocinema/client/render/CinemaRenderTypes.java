@@ -18,7 +18,10 @@ import java.util.function.Function;
 public abstract class CinemaRenderTypes extends RenderType {
     private static final ResourceLocation VIDEO_SHADER_ID =
             ResourceLocation.fromNamespaceAndPath(NeoCinemaMod.MOD_ID, "cinema_video");
+    private static final ResourceLocation PROJECTION_SHADER_ID =
+            ResourceLocation.fromNamespaceAndPath(NeoCinemaMod.MOD_ID, "projector_volume");
     private static @Nullable ShaderInstance videoShader;
+    private static @Nullable ShaderInstance projectionShader;
     private static final ShaderStateShard VIDEO_SHADER = new ShaderStateShard(
             () -> videoShader != null ? videoShader : GameRenderer.getRendertypeEyesShader());
     private static final Function<ResourceLocation, RenderType> VIDEO = Util.memoize(texture -> create(
@@ -27,6 +30,15 @@ public abstract class CinemaRenderTypes extends RenderType {
                     .setShaderState(VIDEO_SHADER)
                     .setTextureState(new TextureStateShard(texture, true, false))
                     .createCompositeState(false)));
+
+    static final RenderType PROJECTION_VOLUME = create(
+            "neocinema_projection_volume", DefaultVertexFormat.POSITION, VertexFormat.Mode.QUADS, 384,
+            CompositeState.builder()
+                    .setShaderState(new ShaderStateShard(CinemaRenderTypes::projectionShader))
+                    .setTransparencyState(LIGHTNING_TRANSPARENCY)
+                    .setDepthTestState(NO_DEPTH_TEST)
+                    .setWriteMaskState(COLOR_WRITE)
+                    .createCompositeState(false));
 
     static final RenderType PROJECTION_LIGHT = create(
             "neocinema_projection_light", DefaultVertexFormat.POSITION_COLOR, VertexFormat.Mode.QUADS, 8192,
@@ -50,6 +62,17 @@ public abstract class CinemaRenderTypes extends RenderType {
         } catch (IOException exception) {
             NeoCinemaMod.LOGGER.warn("[NeoCinema] Video resampling shader unavailable. Using bilinear filtering.", exception);
         }
+        projectionShader = null;
+        try {
+            event.registerShader(new ShaderInstance(event.getResourceProvider(), PROJECTION_SHADER_ID,
+                    DefaultVertexFormat.POSITION), shader -> projectionShader = shader);
+        } catch (IOException exception) {
+            NeoCinemaMod.LOGGER.warn("[NeoCinema] Projector volume shader unavailable.", exception);
+        }
+    }
+
+    static @Nullable ShaderInstance projectionShader() {
+        return projectionShader;
     }
 
     static RenderType video(ResourceLocation texture) {

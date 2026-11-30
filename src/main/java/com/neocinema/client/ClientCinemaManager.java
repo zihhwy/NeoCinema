@@ -7,6 +7,7 @@ import com.neocinema.client.danmaku.ScreenDanmakuManager;
 import com.neocinema.client.gui.CinemaAmplifierScreen;
 import com.neocinema.client.gui.CinemaControlScreen;
 import com.neocinema.client.render.CinemaProjectorRenderer;
+import com.neocinema.client.render.CinemaProjectorVolume;
 import com.neocinema.client.render.CinemaRenderTypes;
 import com.neocinema.client.render.CinemaScreenRenderer;
 import com.neocinema.client.video.CinemaAudioOutput;
@@ -31,6 +32,7 @@ import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.EntityRenderersEvent;
 import net.neoforged.neoforge.client.event.RegisterShadersEvent;
+import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 import net.neoforged.neoforge.client.event.sound.SoundEngineLoadEvent;
 import net.neoforged.neoforge.event.level.LevelEvent;
 import net.neoforged.neoforge.network.PacketDistributor;
@@ -66,6 +68,7 @@ public final class ClientCinemaManager implements ClientPacketHandler {
             player.dispose();
         }
         activePlayers.clear();
+        CinemaProjectorVolume.clear();
         ScreenDanmakuManager.INSTANCE.clearAll();
     }
 
@@ -206,6 +209,11 @@ public final class ClientCinemaManager implements ClientPacketHandler {
 
     @EventBusSubscriber(modid = NeoCinemaMod.MOD_ID, bus = EventBusSubscriber.Bus.GAME, value = Dist.CLIENT)
     public static final class GameBusEvents {
+        @SubscribeEvent
+        public static void onRenderLevelStage(RenderLevelStageEvent event) {
+            CinemaProjectorVolume.render(event);
+        }
+
         @SubscribeEvent
         public static void onClientTick(ClientTickEvent.Post event) {
             INSTANCE.onClientTick();
