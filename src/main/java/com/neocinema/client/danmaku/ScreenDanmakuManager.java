@@ -8,6 +8,7 @@ import com.mojang.logging.LogUtils;
 import com.neocinema.client.video.ClientBiliAuthManager;
 import com.neocinema.client.video.LiveStreamResolver;
 import com.neocinema.sync.CinemaPlaybackState;
+import net.minecraft.client.gui.Font;
 import net.minecraft.core.BlockPos;
 import org.slf4j.Logger;
 
@@ -21,7 +22,6 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
@@ -45,12 +45,9 @@ public final class ScreenDanmakuManager {
     private static final Logger LOGGER = LogUtils.getLogger();
     public static final ScreenDanmakuManager INSTANCE = new ScreenDanmakuManager();
 
-    public static final long SCROLL_DURATION_MS = 8000L;
-    public static final long PIN_DURATION_MS = 4200L;
-    public static final int HALF_SCREEN_LANES = 7;
-    public static final int FULL_SCREEN_LANES = 12;
-    private static final int MAX_VISIBLE_VOD_BULLETS = 48;
-    private static final int MAX_ACTIVE_REALTIME_BULLETS = 64;
+    private static final long MAX_VOD_DELAY_MS = 1_400L;
+    private static final long MAX_REALTIME_DELAY_MS = 3_200L;
+    private static final int MAX_REALTIME_BULLETS = 64;
     private static final long LIVE_POLL_INTERVAL_MS = 2500L;
 
     private static final Pattern BVID_PATTERN = Pattern.compile("(BV[0-9A-Za-z]{10})");
@@ -84,39 +81,25 @@ public final class ScreenDanmakuManager {
     /**
      * Render-ready snapshot of a single active danmaku item at the current frame.
      */
-    public record RenderBullet(
-            String text,
-            int rgbColor,
-            BulletKind kind,
-            int laneHalf,
-            int laneFull,
-            float progress,
-            boolean playerSent
-    ) {
+    public record RenderBullet(String text, int rgbColor, BulletKind kind, int width, int lane,
+                               float travelPx, boolean playerSent) {
     }
 
-    private record VodBullet(
-            long appearMs,
-            BulletKind kind,
-            int rgbColor,
-            String text,
-            int laneHalf,
-            int laneFull
-    ) {
-        long durationMs() {
-            return kind == BulletKind.SCROLL ? SCROLL_DURATION_MS : PIN_DURATION_MS;
+    private record VodBullet(long appearMs, BulletKind kind, int rgbColor, String text) {
+    }
+
+    private record RealtimeBullet(long readyMs, String text, int rgbColor, boolean playerSent) {
+    }
+
+    private record Placement(String text, int rgbColor, BulletKind kind, int width, int lane,
+                             long startMs, long endMs, boolean playerSent) {
+        RenderBullet at(DanmakuTracks tracks, long nowMs) {
+            return new RenderBullet(text, rgbColor, kind, width, lane,
+                    tracks.travelPixels(nowMs - startMs), playerSent);
         }
     }
 
-    private record RealtimeBullet(
-            long spawnWallMs,
-            long durationMs,
-            String text,
-            int rgbColor,
-            int laneHalf,
-            int laneFull,
-            boolean playerSent
-    ) {
+    private record Layout(Font font, float spanPx, int lanes, boolean fullScreen) {
     }
 
     public void removeScreen(BlockPos pos) {
@@ -168,12 +151,13 @@ public final class ScreenDanmakuManager {
      * Collects all currently visible VOD + Live + Player danmaku items for rendering on the 3D screen.
      */
     public List<RenderBullet> collectVisibleBullets(BlockPos pos, CinemaPlaybackState state,
-                                                    long currentMediaMs, boolean fullScreenMode) {
+                                                    long currentMediaMs, boolean videoReady,
+                                                    Font font, float spanPx, int lanes, boolean fullScreen) {
         ScreenSession session = sessions.get(pos);
         if (session == null) {
             return List.of();
         }
-        return session.collectVisible(state, currentMediaMs, fullScreenMode);
+        return session.collectVisible(state, currentMediaMs, videoReady, new Layout(font, spanPx, lanes, fullScreen));
     }
 
     public int getLoadedVodCount(BlockPos pos) {
@@ -217,10 +201,20 @@ public final class ScreenDanmakuManager {
         private volatile boolean firstLiveBatch = true;
         private final LinkedHashSet<String> seenLiveKeys = new LinkedHashSet<>();
 
-        // Real-time bullets (Bilibili Live + In-Game Player Danmaku)
+        // Incoming comments can arrive on a polling thread. Placements are calculated on the render thread.
         private final List<RealtimeBullet> realtimeBullets = new ArrayList<>();
-        private final long[] rtFreeHalf = new long[HALF_SCREEN_LANES];
-        private final long[] rtFreeFull = new long[FULL_SCREEN_LANES];
+        private final List<Placement> activeRealtime = new ArrayList<>();
+        private Layout layout;
+        private List<VodBullet> plannedSource;
+        private List<Placement> vodPlan = List.of();
+        private DanmakuTracks vodTracks;
+        private DanmakuTracks realtimeTracks;
+        private int realtimeFirstLane;
+        private long longestPlacementMs;
+        private long lastRenderMs;
+        private long lastMediaMs;
+        private long firstVisibleMediaMs;
+        private boolean wasVideoReady;
 
         ScreenSession(BlockPos pos) {
             this.pos = pos;
@@ -280,115 +274,146 @@ public final class ScreenDanmakuManager {
         }
 
         void enqueueRealtimeBullet(String text, int rgbColor, boolean playerSent, long delayOffsetMs) {
-            long now = System.currentTimeMillis() + Math.max(0L, delayOffsetMs);
-            long gapMs = Math.min(3400L, 1250L + text.length() * 65L);
-            int laneH;
-            int laneF;
+            long now = System.currentTimeMillis();
             synchronized (realtimeBullets) {
-                // Prune expired first
-                long wallNow = System.currentTimeMillis();
-                realtimeBullets.removeIf(b -> wallNow - b.spawnWallMs > b.durationMs + 500L);
-                if (realtimeBullets.size() >= MAX_ACTIVE_REALTIME_BULLETS && !playerSent) {
+                realtimeBullets.removeIf(b -> now - b.readyMs > MAX_REALTIME_DELAY_MS);
+                if (realtimeBullets.size() >= MAX_REALTIME_BULLETS
+                        && (!playerSent || !removeOldestExternalBullet())) {
                     return;
                 }
-                laneH = pickRealtimeLane(rtFreeHalf, now, gapMs);
-                laneF = pickRealtimeLane(rtFreeFull, now, gapMs);
-                realtimeBullets.add(new RealtimeBullet(
-                        now, SCROLL_DURATION_MS, text, rgbColor, laneH, laneF, playerSent
-                ));
+                realtimeBullets.add(new RealtimeBullet(now + delayOffsetMs, text, rgbColor, playerSent));
             }
         }
 
-        private static int pickRealtimeLane(long[] laneFreeAt, long spawnMs, long gapMs) {
-            int bestLane = 0;
-            long earliest = Long.MAX_VALUE;
-            for (int i = 0; i < laneFreeAt.length; i++) {
-                if (laneFreeAt[i] <= spawnMs) {
-                    laneFreeAt[i] = spawnMs + gapMs;
-                    return i;
-                }
-                if (laneFreeAt[i] < earliest) {
-                    earliest = laneFreeAt[i];
-                    bestLane = i;
+        private boolean removeOldestExternalBullet() {
+            var pending = realtimeBullets.iterator();
+            while (pending.hasNext()) {
+                if (!pending.next().playerSent) {
+                    pending.remove();
+                    return true;
                 }
             }
-            laneFreeAt[bestLane] = spawnMs + gapMs;
-            return bestLane;
+            return false;
         }
 
-        List<RenderBullet> collectVisible(CinemaPlaybackState state, long currentMediaMs, boolean fullScreenMode) {
+        List<RenderBullet> collectVisible(CinemaPlaybackState state, long mediaNow, boolean videoReady, Layout nextLayout) {
+            long wallNow = System.currentTimeMillis();
+            long wallElapsed = wallNow - lastRenderMs;
+            long mediaElapsed = mediaNow - lastMediaMs;
+            List<VodBullet> source = state.live() ? List.of() : this.vodBullets;
+            boolean rebuilt = plannedSource != source || !nextLayout.equals(layout);
+            if (rebuilt) {
+                rebuildLayout(source, nextLayout);
+            }
+
+            // After seeking, buffering or returning to the auditorium, skip comments that already entered.
+            if (rebuilt || !wasVideoReady || wallElapsed > 1_000L || mediaElapsed < -250L
+                    || mediaElapsed > Math.max(500L, wallElapsed * state.playbackSpeed() + 300L)) {
+                firstVisibleMediaMs = Math.max(0L, mediaNow - 50L);
+            }
+            if (wallElapsed > 1_000L) {
+                activeRealtime.clear();
+                realtimeTracks.reset();
+            }
+            lastRenderMs = wallNow;
+            lastMediaMs = mediaNow;
+            wasVideoReady = videoReady;
+
             List<RenderBullet> out = new ArrayList<>();
-
-            // 1. Timeline-synchronized VOD / Bangumi danmaku
-            List<VodBullet> vod = this.vodBullets;
-            if (!state.live() && !vod.isEmpty()) {
-                long lookbackStart = currentMediaMs - SCROLL_DURATION_MS;
-                int startIdx = lowerBoundAppearMs(vod, lookbackStart);
-                int count = 0;
-                for (int i = startIdx; i < vod.size(); i++) {
-                    VodBullet b = vod.get(i);
-                    if (b.appearMs > currentMediaMs) {
+            if (videoReady) {
+                long cutoff = Math.max(firstVisibleMediaMs, mediaNow - longestPlacementMs);
+                for (int i = firstPlacementAt(cutoff); i < vodPlan.size(); i++) {
+                    Placement bullet = vodPlan.get(i);
+                    if (bullet.startMs > mediaNow) {
                         break;
                     }
-                    // In subtitle-safe HALF mode, skip bottom-pinned bullets so movie subtitles remain 100% clear!
-                    if (!fullScreenMode && b.kind == BulletKind.BOTTOM) {
-                        continue;
-                    }
-                    long elapsed = currentMediaMs - b.appearMs;
-                    long dur = b.durationMs();
-                    if (elapsed >= 0L && elapsed <= dur) {
-                        float progress = (float) elapsed / (float) dur;
-                        out.add(new RenderBullet(
-                                b.text, b.rgbColor, b.kind, b.laneHalf, b.laneFull, progress, false
-                        ));
-                        count++;
-                        if (count >= MAX_VISIBLE_VOD_BULLETS) {
-                            break;
-                        }
+                    if (bullet.endMs > mediaNow) {
+                        out.add(bullet.at(vodTracks, mediaNow));
                     }
                 }
             }
-
-            // 2. Real-time Bilibili Live & In-Game Player Danmaku (wall-clock driven)
-            long wallNow = System.currentTimeMillis();
-            synchronized (realtimeBullets) {
-                Iterator<RealtimeBullet> it = realtimeBullets.iterator();
-                while (it.hasNext()) {
-                    RealtimeBullet rb = it.next();
-                    long elapsed = wallNow - rb.spawnWallMs;
-                    if (elapsed > rb.durationMs) {
-                        it.remove();
-                        continue;
-                    }
-                    if (elapsed < 0L) {
-                        // Staggered future bullet waiting a few hundred ms to enter smoothly
-                        continue;
-                    }
-                    float progress = (float) elapsed / (float) rb.durationMs;
-                    out.add(new RenderBullet(
-                            rb.text, rb.rgbColor, BulletKind.SCROLL,
-                            rb.laneHalf, rb.laneFull, progress, rb.playerSent
-                    ));
-                }
-            }
-
+            appendRealtime(out, wallNow, videoReady);
             return out;
         }
 
-        private static int lowerBoundAppearMs(List<VodBullet> list, long minAppearMs) {
-            int low = 0;
-            int high = list.size() - 1;
-            int ans = list.size();
-            while (low <= high) {
-                int mid = (low + high) >>> 1;
-                if (list.get(mid).appearMs >= minAppearMs) {
-                    ans = mid;
-                    high = mid - 1;
-                } else {
-                    low = mid + 1;
+        private void rebuildLayout(List<VodBullet> source, Layout layout) {
+            this.plannedSource = source;
+            this.layout = layout;
+            int rows = layout.lanes;
+            int realtimeRows = source.isEmpty() ? rows : rows >= 10 ? 2 : rows >= 2 ? 1 : 0;
+            int vodRows = rows - realtimeRows;
+            // Reserve a strip for player comments so wall-clock messages cannot cross timeline comments.
+            realtimeFirstLane = layout.fullScreen ? vodRows / 2 : vodRows;
+            realtimeTracks = new DanmakuTracks(layout.spanPx, realtimeRows);
+            activeRealtime.clear();
+            vodTracks = new DanmakuTracks(layout.spanPx, vodRows);
+            longestPlacementMs = 0L;
+            List<Placement> plan = new ArrayList<>(source.size());
+            for (VodBullet bullet : source) {
+                if (!layout.fullScreen && bullet.kind == BulletKind.BOTTOM) {
+                    continue;
+                }
+                int width = layout.font.width(bullet.text);
+                if (width <= 0) {
+                    continue;
+                }
+                DanmakuTracks.Slot slot = vodTracks.reserve(bullet.kind, width, bullet.appearMs,
+                        bullet.appearMs + MAX_VOD_DELAY_MS);
+                if (slot != null) {
+                    int lane = slot.lane() < realtimeFirstLane ? slot.lane() : slot.lane() + realtimeRows;
+                    plan.add(new Placement(bullet.text, bullet.rgbColor, bullet.kind, width, lane,
+                            slot.starts(), slot.ends(), false));
+                    longestPlacementMs = Math.max(longestPlacementMs, slot.ends() - slot.starts());
                 }
             }
-            return ans == list.size() ? 0 : ans;
+            plan.sort(Comparator.comparingLong(Placement::startMs));
+            vodPlan = plan;
+        }
+
+        private void appendRealtime(List<RenderBullet> out, long now, boolean videoReady) {
+            activeRealtime.removeIf(b -> b.endMs <= now || (!videoReady && !b.playerSent));
+            synchronized (realtimeBullets) {
+                Iterator<RealtimeBullet> pending = realtimeBullets.iterator();
+                while (pending.hasNext()) {
+                    RealtimeBullet bullet = pending.next();
+                    if (now - bullet.readyMs > MAX_REALTIME_DELAY_MS) {
+                        pending.remove();
+                        continue;
+                    }
+                    if (bullet.readyMs > now || (!videoReady && !bullet.playerSent)
+                            || activeRealtime.size() >= MAX_REALTIME_BULLETS) {
+                        continue;
+                    }
+                    int width = layout.font.width(bullet.text);
+                    if (width <= 0) {
+                        pending.remove();
+                        continue;
+                    }
+                    DanmakuTracks.Slot slot = realtimeTracks.reserve(BulletKind.SCROLL, width, now, now);
+                    if (slot != null) {
+                        activeRealtime.add(new Placement(bullet.text, bullet.rgbColor, BulletKind.SCROLL, width,
+                                realtimeFirstLane + slot.lane(), slot.starts(), slot.ends(), bullet.playerSent));
+                        pending.remove();
+                    }
+                }
+            }
+            for (Placement bullet : activeRealtime) {
+                out.add(bullet.at(realtimeTracks, now));
+            }
+        }
+
+        private int firstPlacementAt(long timeMs) {
+            int low = 0;
+            int high = vodPlan.size();
+            while (low < high) {
+                int mid = (low + high) >>> 1;
+                if (vodPlan.get(mid).startMs < timeMs) {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            return low;
         }
 
         // --- Async Loaders ---
@@ -658,9 +683,7 @@ public final class ScreenDanmakuManager {
             return List.of();
         }
 
-        record RawEntry(long appearMs, BulletKind kind, int rgbColor, String text) {
-        }
-        List<RawEntry> rawList = new ArrayList<>();
+        List<VodBullet> bullets = new ArrayList<>();
 
         Matcher m = XML_DANMAKU_PATTERN.matcher(xml);
         while (m.find()) {
@@ -693,61 +716,16 @@ public final class ScreenDanmakuManager {
                 if (color == 0) {
                     color = 0xFFFFFF;
                 }
-                long appearMs = Math.max(0L, Math.round(sec * 1000.0D));
-                rawList.add(new RawEntry(appearMs, kind, color, body));
+                if (Double.isFinite(sec) && sec <= Integer.MAX_VALUE) {
+                    long appearMs = Math.max(0L, Math.round(sec * 1000.0D));
+                    bullets.add(new VodBullet(appearMs, kind, color, body));
+                }
             } catch (NumberFormatException ignored) {
             }
         }
 
-        if (rawList.isEmpty()) {
-            return List.of();
-        }
-
-        rawList.sort(Comparator.comparingLong(RawEntry::appearMs));
-
-        // Deterministic anti-overlap lane assignment so all players see identical bullet lanes at any timestamp
-        long[] scrollFreeHalf = new long[HALF_SCREEN_LANES];
-        long[] scrollFreeFull = new long[FULL_SCREEN_LANES];
-        long[] topFreeHalf = new long[Math.max(3, HALF_SCREEN_LANES - 2)];
-        long[] topFreeFull = new long[Math.max(4, FULL_SCREEN_LANES / 2)];
-        long[] botFreeFull = new long[Math.max(4, FULL_SCREEN_LANES / 2)];
-
-        List<VodBullet> assigned = new ArrayList<>(rawList.size());
-        for (RawEntry r : rawList) {
-            int laneH;
-            int laneF;
-            if (r.kind == BulletKind.SCROLL) {
-                long gapMs = Math.min(3500L, 1200L + r.text.length() * 65L);
-                laneH = assignLane(scrollFreeHalf, r.appearMs, gapMs);
-                laneF = assignLane(scrollFreeFull, r.appearMs, gapMs);
-            } else if (r.kind == BulletKind.TOP) {
-                laneH = assignLane(topFreeHalf, r.appearMs, PIN_DURATION_MS);
-                laneF = assignLane(topFreeFull, r.appearMs, PIN_DURATION_MS);
-            } else {
-                laneH = 0;
-                laneF = assignLane(botFreeFull, r.appearMs, PIN_DURATION_MS);
-            }
-            assigned.add(new VodBullet(r.appearMs, r.kind, r.rgbColor, r.text, laneH, laneF));
-        }
-
-        return Collections.unmodifiableList(assigned);
-    }
-
-    private static int assignLane(long[] freeAt, long appearMs, long occupyMs) {
-        int best = 0;
-        long earliest = Long.MAX_VALUE;
-        for (int i = 0; i < freeAt.length; i++) {
-            if (freeAt[i] <= appearMs) {
-                freeAt[i] = appearMs + occupyMs;
-                return i;
-            }
-            if (freeAt[i] < earliest) {
-                earliest = freeAt[i];
-                best = i;
-            }
-        }
-        freeAt[best] = appearMs + occupyMs;
-        return best;
+        bullets.sort(Comparator.comparingLong(VodBullet::appearMs));
+        return List.copyOf(bullets);
     }
 
     private static String decompressBiliXmlBytes(byte[] data) {

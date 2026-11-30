@@ -2,6 +2,7 @@ package com.neocinema.client.render;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.pipeline.TextureTarget;
+import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.BufferBuilder;
 import com.mojang.blaze3d.vertex.ByteBufferBuilder;
@@ -14,6 +15,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 import org.joml.Matrix4f;
+import org.lwjgl.opengl.GL30C;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -38,7 +40,9 @@ public final class CinemaProjectorVolume {
         try {
             ShaderInstance shader = CinemaRenderTypes.projectionShader();
             RenderTarget main = Minecraft.getInstance().getMainRenderTarget();
-            if (shader == null || main.getDepthTextureId() <= 0) {
+            // Shader packs own their framebuffer. The depth copy below is for Minecraft's main target.
+            if (shader == null || ShaderPackCompatibility.isActive() || main.getDepthTextureId() <= 0
+                    || GlStateManager._getInteger(GL30C.GL_DRAW_FRAMEBUFFER_BINDING) != main.frameBufferId) {
                 return;
             }
 
@@ -59,6 +63,7 @@ public final class CinemaProjectorVolume {
     }
 
     private static void copySceneDepth(RenderTarget main) {
+        int readFramebuffer = GlStateManager._getInteger(GL30C.GL_READ_FRAMEBUFFER_BINDING);
         try {
             if (sceneDepth == null) {
                 sceneDepth = new TextureTarget(main.width, main.height, true, Minecraft.ON_OSX);
@@ -71,6 +76,7 @@ public final class CinemaProjectorVolume {
             sceneDepth.copyDepthFrom(main);
         } finally {
             main.bindWrite(true);
+            GlStateManager._glBindFramebuffer(GL30C.GL_READ_FRAMEBUFFER, readFramebuffer);
         }
     }
 

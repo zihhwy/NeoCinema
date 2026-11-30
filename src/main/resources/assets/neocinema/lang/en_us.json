@@ -1,4 +1,9 @@
 {
+  "gui.neocinema.danmaku.font_size": "Size %s",
+  "gui.neocinema.danmaku.size.small": "S",
+  "gui.neocinema.danmaku.size.medium": "M",
+  "gui.neocinema.danmaku.size.large": "L",
+  "gui.neocinema.danmaku.size.extra_large": "XL",
   "block.neocinema.cinema_projector": "Cinema Projector",
   "message.neocinema.projector.unpaired": "Pair a Cinema Remote with the screen, then use it on the projector.",
   "message.neocinema.projector.paired": "Projector linked to screen at %s.",

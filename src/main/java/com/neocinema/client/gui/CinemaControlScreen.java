@@ -1,6 +1,7 @@
 package com.neocinema.client.gui;
 
 import com.neocinema.client.danmaku.ScreenDanmakuManager;
+import com.neocinema.config.NeoCinemaConfig;
 import com.neocinema.client.video.ClientBiliAuthManager;
 import com.neocinema.command.CinemaCommand;
 import com.neocinema.network.ModNetwork;
@@ -90,6 +91,7 @@ public class CinemaControlScreen extends Screen {
     private StyledButton qualityBtn;
     private StyledButton danmakuModeBtn;
     private StyledButton danmakuColorBtn;
+    private StyledButton danmakuSizeBtn;
     private EditBox danmakuInput;
     private StyledButton sendDanmakuBtn;
 
@@ -235,7 +237,7 @@ public class CinemaControlScreen extends Screen {
                     screenPos, nextTier, state.danmakuMode()));
         }));
 
-        // Dedicated Danmaku Row (70+4+42+4+176+4+56 = 356px)
+        // Danmaku mode, color, personal font size, and chat input
         int r3Y = panelTop + 138;
         this.danmakuModeBtn = addPlaybackBtn(new StyledButton(x, r3Y, 70, 20,
                 Component.empty(), BtnTheme.TEAL_BADGE, b -> {
@@ -250,8 +252,16 @@ public class CinemaControlScreen extends Screen {
             refreshWidgetsVisibilityAndLabels();
         }));
 
+        this.danmakuSizeBtn = addPlaybackBtn(new StyledButton(x + 120, r3Y, 68, 20,
+                Component.empty(), BtnTheme.SLATE, b -> {
+            var size = NeoCinemaConfig.CLIENT.danmakuFontSize;
+            size.set(size.get().next());
+            NeoCinemaConfig.CLIENT_SPEC.save();
+            refreshWidgetsVisibilityAndLabels();
+        }));
+
         String prevDm = this.danmakuInput != null ? this.danmakuInput.getValue() : "";
-        this.danmakuInput = new EditBox(this.font, x + 120, r3Y, 176, 20, Component.literal("发送实时弹幕"));
+        this.danmakuInput = new EditBox(this.font, x + 192, r3Y, 104, 20, Component.literal("发送实时弹幕"));
         this.danmakuInput.setMaxLength(64);
         this.danmakuInput.setHint(Component.literal("§8输入实时弹幕回车发射..."));
         this.danmakuInput.setValue(prevDm);
@@ -503,6 +513,11 @@ public class CinemaControlScreen extends Screen {
         }
         if (danmakuColorBtn != null) {
             danmakuColorBtn.setMessage(Component.literal(DANMAKU_COLOR_LABELS[selectedDanmakuColorIdx % DANMAKU_COLOR_VALUES.length]));
+        }
+
+        if (danmakuSizeBtn != null) {
+            Component size = Component.translatable(NeoCinemaConfig.CLIENT.danmakuFontSize.get().translationKey());
+            danmakuSizeBtn.setMessage(Component.translatable("gui.neocinema.danmaku.font_size", size));
         }
 
         // Tab 2 widgets

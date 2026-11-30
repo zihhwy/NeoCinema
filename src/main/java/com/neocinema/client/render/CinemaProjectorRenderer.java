@@ -43,6 +43,8 @@ import java.util.WeakHashMap;
 public final class CinemaProjectorRenderer implements BlockEntityRenderer<CinemaProjectorBlockEntity> {
     private static final TagKey<Block> PROJECTION_TRANSPARENT = TagKey.create(Registries.BLOCK,
             ResourceLocation.fromNamespaceAndPath(NeoCinemaMod.MOD_ID, "projection_transparent"));
+    private static final float[] HAZE_OFFSETS = {-1.0F, -0.5F, 0.0F, 0.5F, 1.0F};
+    private static final float[] HAZE_FALLOFF = {0.0F, 0.52F, 1.0F, 0.52F, 0.0F};
     private final Map<CinemaProjectorBlockEntity, Occlusion> occlusionCache = new WeakHashMap<>();
 
     public CinemaProjectorRenderer(BlockEntityRendererProvider.Context context) {
@@ -53,7 +55,8 @@ public final class CinemaProjectorRenderer implements BlockEntityRenderer<Cinema
                        MultiBufferSource buffers, int packedLight, int packedOverlay) {
         float intensity = NeoCinemaConfig.CLIENT.projectorBeamIntensity.get().floatValue();
         Level level = projector.getLevel();
-        if (level == null || intensity <= 0.0F || !NeoCinemaConfig.CLIENT.enableRendering.get()) {
+        if (level == null || intensity <= 0.0F || ShaderPackCompatibility.isShadowPass()
+                || !NeoCinemaConfig.CLIENT.enableRendering.get()) {
             return;
         }
 
@@ -100,12 +103,17 @@ public final class CinemaProjectorRenderer implements BlockEntityRenderer<Cinema
                 + 0.025F * Mth.sin((float) (seconds * 17.0));
         float haze = intensity * rangeFade * flutter;
         Vec3 origin = Vec3.atLowerCornerOf(projectorPos);
-        VertexConsumer light = buffers.getBuffer(CinemaRenderTypes.PROJECTION_LIGHT);
+        boolean compatible = ShaderPackCompatibility.isActive();
+        VertexConsumer light = buffers.getBuffer(CinemaRenderTypes.projectionLight(compatible));
         Matrix4f pose = poses.last().pose();
 
-        CinemaProjectorVolume.queue(projectorPos, lens, bottomLeft, right, up, screenFacing, end, haze);
         Projection projection = new Projection(lens.subtract(origin), bottomLeft.subtract(origin), right, up,
                 right.normalize().scale(CinemaProjectorVolume.APERTURE));
+        if (compatible) {
+            drawCompatibleHaze(light, pose, projection, toViewer, end, haze);
+        } else {
+            CinemaProjectorVolume.queue(projectorPos, lens, bottomLeft, right, up, screenFacing, end, haze);
+        }
 
         Vector3f viewLeft = camera.getLeftVector();
         Vector3f viewUp = camera.getUpVector();
@@ -147,6 +155,52 @@ public final class CinemaProjectorRenderer implements BlockEntityRenderer<Cinema
         });
         return hit.getType() == HitResult.Type.MISS ? 1.0F
                 : (float) (lens.distanceTo(hit.getLocation()) / lens.distanceTo(target));
+    }
+
+    private static void drawCompatibleHaze(VertexConsumer light, Matrix4f pose, Projection projection,
+                                           Vec3 toViewer, float end, float intensity) {
+        Vec3 axis = projection.point(0.5, 0.5, 1.0).subtract(projection.lens);
+        Vec3 across = axis.cross(toViewer).normalize();
+        double dx = across.dot(projection.right.normalize()) / projection.right.length();
+        double dy = across.y / projection.up.length();
+        double extent = Math.max(Math.abs(dx), Math.abs(dy));
+        if (extent < 1.0E-5) {
+            return;
+        }
+        dx *= 0.5 / extent;
+        dy *= 0.5 / extent;
+
+        // A feathered ribbon faces the viewer and stays inside the clipped projection footprint.
+        float shoulder = end * 0.22F;
+        float tail = end * 0.85F;
+        for (int i = 0; i < HAZE_OFFSETS.length - 1; i++) {
+            float left = HAZE_OFFSETS[i];
+            float right = HAZE_OFFSETS[i + 1];
+            double u0 = 0.5 + dx * left;
+            double v0 = 0.5 + dy * left;
+            double u1 = 0.5 + dx * right;
+            double v1 = 0.5 + dy * right;
+            float alpha0 = 0.13F * intensity * HAZE_FALLOFF[i];
+            float alpha1 = 0.13F * intensity * HAZE_FALLOFF[i + 1];
+            Vec3 near0 = projection.point(u0, v0, 0.0);
+            Vec3 near1 = projection.point(u1, v1, 0.0);
+            Vec3 shoulder0 = projection.point(u0, v0, shoulder);
+            Vec3 shoulder1 = projection.point(u1, v1, shoulder);
+            Vec3 tail0 = projection.point(u0, v0, tail);
+            Vec3 tail1 = projection.point(u1, v1, tail);
+            vertex(light, pose, near0, 0.0F);
+            vertex(light, pose, near1, 0.0F);
+            vertex(light, pose, shoulder1, alpha1);
+            vertex(light, pose, shoulder0, alpha0);
+            vertex(light, pose, shoulder0, alpha0);
+            vertex(light, pose, shoulder1, alpha1);
+            vertex(light, pose, tail1, alpha1 * 0.5F);
+            vertex(light, pose, tail0, alpha0 * 0.5F);
+            vertex(light, pose, tail0, alpha0 * 0.5F);
+            vertex(light, pose, tail1, alpha1 * 0.5F);
+            vertex(light, pose, projection.point(u1, v1, end), 0.0F);
+            vertex(light, pose, projection.point(u0, v0, end), 0.0F);
+        }
     }
 
     private static void drawDust(VertexConsumer light, Matrix4f pose, Projection projection, Vector3f viewLeft,

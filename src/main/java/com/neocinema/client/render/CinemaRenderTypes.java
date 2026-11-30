@@ -49,6 +49,15 @@ public abstract class CinemaRenderTypes extends RenderType {
                     .setWriteMaskState(COLOR_WRITE)
                     .createCompositeState(false));
 
+    private static final RenderType COMPATIBLE_PROJECTION_LIGHT = create(
+            "neocinema_projection_light_compatible", DefaultVertexFormat.POSITION_COLOR, VertexFormat.Mode.QUADS, 4096,
+            CompositeState.builder()
+                    .setShaderState(RENDERTYPE_LIGHTNING_SHADER)
+                    .setTransparencyState(LIGHTNING_TRANSPARENCY)
+                    .setCullState(NO_CULL)
+                    .setWriteMaskState(COLOR_WRITE)
+                    .createCompositeState(false));
+
     private CinemaRenderTypes(String name, VertexFormat format, VertexFormat.Mode mode, int bufferSize,
                               boolean affectsCrumbling, boolean sortOnUpload, Runnable setup, Runnable clear) {
         super(name, format, mode, bufferSize, affectsCrumbling, sortOnUpload, setup, clear);
@@ -76,6 +85,10 @@ public abstract class CinemaRenderTypes extends RenderType {
     }
 
     static RenderType video(ResourceLocation texture) {
-        return VIDEO.apply(texture);
+        return ShaderPackCompatibility.isActive() ? RenderType.entitySolid(texture) : VIDEO.apply(texture);
+    }
+
+    static RenderType projectionLight(boolean compatible) {
+        return compatible ? COMPATIBLE_PROJECTION_LIGHT : PROJECTION_LIGHT;
     }
 }

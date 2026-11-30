@@ -1,4 +1,9 @@
 {
+  "gui.neocinema.danmaku.font_size": "字号 %s",
+  "gui.neocinema.danmaku.size.small": "小",
+  "gui.neocinema.danmaku.size.medium": "中",
+  "gui.neocinema.danmaku.size.large": "大",
+  "gui.neocinema.danmaku.size.extra_large": "特大",
   "block.neocinema.cinema_projector": "影院放映机",
   "message.neocinema.projector.unpaired": "先用放映遥控器右键幕布，再用它右键放映机。",
   "message.neocinema.projector.paired": "放映机已绑定到幕布 [%s]。",
