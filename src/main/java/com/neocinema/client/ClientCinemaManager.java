@@ -7,6 +7,7 @@ import com.neocinema.client.danmaku.ScreenDanmakuManager;
 import com.neocinema.client.gui.CinemaAmplifierScreen;
 import com.neocinema.client.gui.CinemaControlScreen;
 import com.neocinema.client.render.CinemaProjectorRenderer;
+import com.neocinema.client.render.CinemaRenderTypes;
 import com.neocinema.client.render.CinemaScreenRenderer;
 import com.neocinema.client.video.CinemaAudioOutput;
 import com.neocinema.client.video.ClientBiliAuthManager;
@@ -29,6 +30,7 @@ import net.neoforged.fml.event.lifecycle.FMLClientSetupEvent;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.EntityRenderersEvent;
+import net.neoforged.neoforge.client.event.RegisterShadersEvent;
 import net.neoforged.neoforge.client.event.sound.SoundEngineLoadEvent;
 import net.neoforged.neoforge.event.level.LevelEvent;
 import net.neoforged.neoforge.network.PacketDistributor;
@@ -188,6 +190,11 @@ public final class ClientCinemaManager implements ClientPacketHandler {
         @SubscribeEvent
         public static void onSoundEngineLoad(SoundEngineLoadEvent event) {
             CinemaAudioOutput.onSoundEngineLoad();
+        }
+
+        @SubscribeEvent
+        public static void onRegisterShaders(RegisterShadersEvent event) {
+            CinemaRenderTypes.registerShaders(event);
         }
 
         @SubscribeEvent
