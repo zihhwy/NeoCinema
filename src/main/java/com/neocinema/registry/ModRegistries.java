@@ -3,6 +3,8 @@ package com.neocinema.registry;
 import com.neocinema.NeoCinemaMod;
 import com.neocinema.block.CinemaAmplifierBlock;
 import com.neocinema.block.CinemaAmplifierBlockEntity;
+import com.neocinema.block.CinemaProjectorBlock;
+import com.neocinema.block.CinemaProjectorBlockEntity;
 import com.neocinema.block.CinemaScreenBlock;
 import com.neocinema.block.CinemaScreenBlockEntity;
 import com.neocinema.block.CinemaScreenPartBlock;
@@ -42,6 +44,15 @@ public final class ModRegistries {
                     .sound(SoundType.METAL)
                     .noOcclusion()
                     .lightLevel(state -> 4))
+    );
+
+    public static final DeferredBlock<CinemaProjectorBlock> CINEMA_PROJECTOR_BLOCK = BLOCKS.register(
+            "cinema_projector",
+            () -> new CinemaProjectorBlock(BlockBehaviour.Properties.of()
+                    .mapColor(MapColor.COLOR_BLACK)
+                    .strength(2.5F, 6.0F)
+                    .sound(SoundType.METAL)
+                    .noOcclusion())
     );
 
     public static final DeferredBlock<CinemaScreenPartBlock> CINEMA_SCREEN_PART_BLOCK = BLOCKS.register(
@@ -97,6 +108,10 @@ public final class ModRegistries {
             new Item.Properties()
     );
 
+    public static final DeferredItem<BlockItem> CINEMA_PROJECTOR_ITEM = ITEMS.registerSimpleBlockItem(
+            "cinema_projector", CINEMA_PROJECTOR_BLOCK, new Item.Properties()
+    );
+
     public static final DeferredItem<BlockItem> CINEMA_AMPLIFIER_ITEM = ITEMS.registerSimpleBlockItem(
             "cinema_amplifier",
             CINEMA_AMPLIFIER_BLOCK,
@@ -142,6 +157,12 @@ public final class ModRegistries {
             );
 
     @SuppressWarnings("DataFlowIssue")
+    public static final DeferredHolder<BlockEntityType<?>, BlockEntityType<CinemaProjectorBlockEntity>> CINEMA_PROJECTOR_BE =
+            BLOCK_ENTITIES.register("cinema_projector", () -> BlockEntityType.Builder.of(
+                    CinemaProjectorBlockEntity::new, CINEMA_PROJECTOR_BLOCK.get()
+            ).build(null));
+
+    @SuppressWarnings("DataFlowIssue")
     public static final DeferredHolder<BlockEntityType<?>, BlockEntityType<CinemaAmplifierBlockEntity>> CINEMA_AMPLIFIER_BE =
             BLOCK_ENTITIES.register(
                     "cinema_amplifier",
@@ -170,6 +191,7 @@ public final class ModRegistries {
                     .icon(() -> CINEMA_SCREEN_ITEM.get().getDefaultInstance())
                     .displayItems((params, output) -> {
                         output.accept(CINEMA_SCREEN_ITEM.get());
+                        output.accept(CINEMA_PROJECTOR_ITEM.get());
                         output.accept(CINEMA_AMPLIFIER_ITEM.get());
                         output.accept(CINEMA_MAIN_SPEAKER_ITEM.get());
                         output.accept(CINEMA_SUBWOOFER_ITEM.get());

@@ -1,4 +1,10 @@
 {
+  "block.neocinema.cinema_projector": "影院放映机",
+  "message.neocinema.projector.unpaired": "先用放映遥控器右键幕布，再用它右键放映机。",
+  "message.neocinema.projector.paired": "放映机已绑定到幕布 [%s]。",
+  "message.neocinema.projector.missing": "幕布需要在当前维度且已加载。若幕布已移动，请重新配对遥控器。",
+  "message.neocinema.projector.aim": "请在幕布正面 %s 格内摆放放映机，并让镜头朝向幕布。",
+  "message.neocinema.projector.permission": "你没有绑定这台放映机的权限。",
   "itemGroup.neocinema": "NeoCinema 同步影院",
   "block.neocinema.cinema_screen": "放映幕布控制器",
   "block.neocinema.cinema_screen_part": "放映幕布面板",

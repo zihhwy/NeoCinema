@@ -2,7 +2,6 @@ package com.neocinema.client.video;
 
 import com.mojang.logging.LogUtils;
 import com.neocinema.NeoCinemaMod;
-import com.neocinema.config.NeoCinemaConfig;
 import com.neocinema.network.ModNetwork;
 import com.neocinema.sync.CinemaPlaybackState;
 import com.neocinema.sync.ClientClockSync;
@@ -39,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -50,7 +50,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class WaterMedia3Backend {
     private static final Logger LOGGER = LogUtils.getLogger();
-    private static volatile Thread renderThread;
     private static final AtomicBoolean LIVE_PLATFORM_REGISTERED = new AtomicBoolean(false);
     private static volatile String lastPlatformError = "";
 
@@ -61,12 +60,6 @@ public final class WaterMedia3Backend {
     private static final long SOFT_NUDGE_EXIT_MS = 180L;
 
     private WaterMedia3Backend() {
-    }
-
-    public static void recordRenderThread(Thread thread) {
-        if (renderThread == null && thread != null) {
-            renderThread = thread;
-        }
     }
 
     public static boolean isReady() {
@@ -136,9 +129,16 @@ public final class WaterMedia3Backend {
 
     public static final class Instance {
         private final BlockPos pos;
-        private final ExecutorService executor;
+        private final ExecutorService executor = Executors.newSingleThreadExecutor(task -> {
+            Thread thread = new Thread(task, "neocinema-watermedia");
+            thread.setDaemon(true);
+            return thread;
+        });
 
         private volatile MediaPlayer player;
+        private volatile long requestId;
+        private volatile AudioContext activeAudio;
+        private volatile boolean pendingInitialSeek;
         private ExternalGlTexture wrapperTexture;
         private ResourceLocation textureLocation;
 
@@ -163,121 +163,158 @@ public final class WaterMedia3Backend {
         private int tickThrottle = 0;
         private int spatialThrottle = 0;
 
-        public Instance(BlockPos pos, ExecutorService executor) {
+        private static final class AudioContext {
+            private final long revision;
+            private final long handle;
+            private ALEngine engine;
+
+            private AudioContext(long revision, long handle) {
+                this.revision = revision;
+                this.handle = handle;
+            }
+
+            ALEngine attach() {
+                engine = CinemaAudioOutput.attach(revision, handle, () -> PlayerAPI.alEngine(true), ALEngine::release);
+                return engine;
+            }
+
+            void detach() {
+                CinemaAudioOutput.detach(engine);
+            }
+
+            boolean isCurrent() {
+                return CinemaAudioOutput.isCurrent(revision, handle);
+            }
+        }
+
+        public Instance(BlockPos pos) {
             this.pos = pos;
-            this.executor = executor;
         }
 
         public String getErrorDetail() {
             return errorDetail;
         }
 
-        public void openAsync(String effectiveUrl, CinemaPlaybackState initialState, boolean forceReloadCache) {
+        public synchronized void openAsync(String effectiveUrl, CinemaPlaybackState initialState,
+                                           boolean forceReloadCache, long audioRevision) {
             closeCurrentAsync();
-            this.opening = true;
-            this.playbackError = false;
-            this.errorDetail = "";
-            this.reportedDuration = false;
-            this.reportedLive = initialState.live();
-            this.currentAppliedSpeed = 1.0f;
-            this.lastRequestedBaseSpeed = initialState.effectiveSpeed();
-            this.lastRepeat = initialState.loop();
-            this.lastBufferOrSeekWallMs = System.currentTimeMillis();
+            long request = requestId;
+            Thread glThread = Thread.currentThread();
+            opening = true;
+            playbackError = false;
+            errorDetail = "";
+            executor.execute(() -> open(request, glThread, audioRevision, effectiveUrl, initialState, forceReloadCache));
+        }
 
-            this.executor.execute(() -> {
-                if (disposed.get()) return;
-                try {
-                    Thread glThread = renderThread;
-                    if (glThread == null) {
-                        Minecraft mc = Minecraft.getInstance();
-                        mc.submit(() -> renderThread = Thread.currentThread()).join();
-                        glThread = renderThread;
-                    }
-                    final Thread finalGlThread = glThread;
-
-                    // Route live.bilibili.com through NeoCinemaBiliLive Platform so FFDecoder gets Referer + User-Agent + Cookie headers!
-                    isReady();
-                    String targetMrlInput = LiveStreamResolver.isBilibiliLiveUrl(effectiveUrl)
-                            ? LiveStreamResolver.toInternalWaterMediaUri(effectiveUrl)
-                            : effectiveUrl;
-                    if (disposed.get()) return;
-
-                    MRL mrl = PlayerAPI.mrl(targetMrlInput);
-                    // Reload cached MRL when live stream or after Bilibili login/quality upgrade so 1080P60/4K streams are freshly fetched!
-                    if ((forceReloadCache || initialState.live() || LiveStreamResolver.isBilibiliLiveUrl(effectiveUrl))
-                            && mrl.status() != MRL.Status.FETCHING) {
-                        mrl = mrl.reload();
-                    }
-                    mrl.await(25_000L);
-                    if (disposed.get()) return;
-
-                    if (mrl.sourceCount() <= 0) {
-                        LOGGER.warn("[NeoCinema] WATERMeDIA 3.0 could not find playable sources for {}", targetMrlInput);
-                        if (lastPlatformError != null && !lastPlatformError.isBlank()) {
-                            errorDetail = lastPlatformError;
-                        } else {
-                            Throwable ex = mrl.exception();
-                            errorDetail = "解码器无法解析该链接" + (ex != null && ex.getMessage() != null ? ": " + ex.getMessage() : "");
-                        }
-                        playbackError = true;
-                        opening = false;
-                        return;
-                    }
-
-                    Minecraft mc = Minecraft.getInstance();
-                    // Enable ALEngine(true) spatial multi-sink mode for 3D Cinema Speakers & wall soundproofing!
-                    MediaPlayer mp = PlayerAPI.player(
-                            mrl,
-                            () -> PlayerAPI.glEngine(finalGlThread, mc),
-                            () -> PlayerAPI.alEngine(true)
-                    );
-                    if (mp == null) {
-                        playbackError = true;
-                        opening = false;
-                        return;
-                    }
-
-                    applyConfiguredQuality(mp, initialState.qualityTier());
-                    mp.volume(100);
-
-                    boolean isLiveStream = initialState.live() || mp.live();
-                    if (!isLiveStream) {
-                        mp.repeat(initialState.loop());
-                    }
-
-                    if (initialState.playing()) {
-                        mp.start();
-                    } else {
-                        mp.startPaused();
-                    }
-
-                    float baseSpeed = isLiveStream ? 1.0f : initialState.effectiveSpeed();
-                    if (!isLiveStream && Math.abs(baseSpeed - 1.0f) > 0.01f && mp.canSpeed()) {
-                        mp.speed(baseSpeed);
-                        this.currentAppliedSpeed = baseSpeed;
-                    }
-
-                    long freshTargetMs = initialState.computePositionMs(ClientClockSync.estimatedServerTimeMs());
-                    if (!isLiveStream && freshTargetMs > 4000L && mp.canSeek()) {
-                        mp.seek(freshTargetMs);
-                    }
-
-                    this.lastBufferOrSeekWallMs = System.currentTimeMillis();
-                    this.player = mp;
-                    this.opening = false;
-                } catch (Throwable t) {
-                    LOGGER.error("[NeoCinema] WATERMeDIA 3.0 failed opening {}", effectiveUrl, t);
-                    this.playbackError = true;
-                    this.opening = false;
+        private void open(long request, Thread glThread, long audioRevision, String effectiveUrl,
+                          CinemaPlaybackState state, boolean forceReloadCache) {
+            AudioContext audio = new AudioContext(audioRevision, CinemaAudioOutput.context());
+            MediaPlayer candidate = null;
+            try {
+                if (!isOpenRequested(request) || audio.revision != CinemaAudioOutput.revision()) {
+                    return;
                 }
-            });
+                String targetMrlInput = LiveStreamResolver.isBilibiliLiveUrl(effectiveUrl)
+                        ? LiveStreamResolver.toInternalWaterMediaUri(effectiveUrl)
+                        : effectiveUrl;
+                MRL mrl = PlayerAPI.mrl(targetMrlInput);
+                if ((forceReloadCache || state.live() || LiveStreamResolver.isBilibiliLiveUrl(effectiveUrl))
+                        && mrl.status() != MRL.Status.FETCHING) {
+                    mrl = mrl.reload();
+                }
+                mrl.await(25_000L);
+                if (!isOpenRequested(request) || audio.revision != CinemaAudioOutput.revision()) {
+                    return;
+                }
+                if (mrl.sourceCount() <= 0) {
+                    Throwable cause = mrl.exception();
+                    String detail = !LiveStreamResolver.isBilibiliLiveUrl(effectiveUrl) || lastPlatformError.isBlank()
+                            ? "解码器无法解析该链接" + (cause != null && cause.getMessage() != null ? ": " + cause.getMessage() : "")
+                            : lastPlatformError;
+                    failOpen(request, detail);
+                    return;
+                }
+
+                candidate = PlayerAPI.player(mrl, () -> PlayerAPI.glEngine(glThread, Minecraft.getInstance()), audio::attach);
+                if (candidate == null) {
+                    audio.detach();
+                    failOpen(request, "无法创建视频播放器");
+                    return;
+                }
+                applyConfiguredQuality(candidate, state.qualityTier());
+                boolean live = state.live() || candidate.live();
+                if (!live) {
+                    candidate.repeat(state.loop());
+                }
+                float baseSpeed = live ? 1.0F : state.effectiveSpeed();
+                float appliedSpeed = 1.0F;
+                if (Math.abs(baseSpeed - 1.0F) > 0.01F && candidate.canSpeed()) {
+                    candidate.speed(baseSpeed);
+                    appliedSpeed = baseSpeed;
+                }
+
+                // Wait for a seekable frame before restoring the current server position.
+                boolean seekOnReady = !live && state.computePositionMs(ClientClockSync.estimatedServerTimeMs()) > 350L;
+                if (!isOpenRequested(request) || audio.revision != CinemaAudioOutput.revision()) {
+                    return;
+                }
+                boolean started = state.playing() && !seekOnReady ? candidate.start() : candidate.startPaused();
+                if (!started) {
+                    failOpen(request, "无法启动视频播放器");
+                    return;
+                }
+
+                synchronized (this) {
+                    if (!isOpenRequested(request) || audio.revision != CinemaAudioOutput.revision()) {
+                        return;
+                    }
+                    activeAudio = audio;
+                    pendingInitialSeek = seekOnReady;
+                    reportedDuration = false;
+                    reportedLive = state.live();
+                    currentAppliedSpeed = appliedSpeed;
+                    lastRequestedBaseSpeed = baseSpeed;
+                    lastRepeat = state.loop();
+                    lastBufferOrSeekWallMs = System.currentTimeMillis();
+                    player = candidate;
+                    opening = false;
+                    candidate = null;
+                }
+            } catch (Exception | LinkageError ex) {
+                if (isOpenRequested(request) && audio.revision == CinemaAudioOutput.revision()) {
+                    LOGGER.warn("[NeoCinema] WATERMeDIA failed to open the screen at {}", pos, ex);
+                    failOpen(request, "无法启动视频播放器");
+                }
+            } finally {
+                if (candidate != null) {
+                    releasePlayer(candidate, audio);
+                }
+            }
+        }
+
+        private boolean isOpenRequested(long request) {
+            return !disposed.get() && request == requestId;
+        }
+
+        private synchronized void failOpen(long request, String detail) {
+            if (isOpenRequested(request)) {
+                errorDetail = detail;
+                playbackError = true;
+                opening = false;
+            }
+        }
+
+        private MediaPlayer currentPlayer() {
+            MediaPlayer current = player;
+            AudioContext audio = activeAudio;
+            return audio != null && audio.revision == CinemaAudioOutput.revision() ? current : null;
         }
 
         public void tickSyncAndAudio(CinemaPlaybackState state, List<SoundOcclusionHelper.EmitterState> emitters) {
             if (disposed.get() || opening) {
                 return;
             }
-            MediaPlayer mp = this.player;
+            MediaPlayer mp = currentPlayer();
             if (mp == null) {
                 return;
             }
@@ -330,7 +367,9 @@ public final class WaterMedia3Backend {
         }
 
         private void applySpatialEmitters(MediaPlayer mp, List<SoundOcclusionHelper.EmitterState> emitters) {
-            if (disposed.get() || this.player != mp || !mp.spatial() || emitters.isEmpty()) {
+            AudioContext audio = activeAudio;
+            if (disposed.get() || currentPlayer() != mp || audio == null || !audio.isCurrent()
+                    || !mp.spatial() || emitters.isEmpty()) {
                 return;
             }
             List<ALEngine.Sink> currentSinks = mp.sinks();
@@ -382,13 +421,17 @@ public final class WaterMedia3Backend {
                         new SFXEngine.SpatialAudio.Environment() {
                             @Override
                             public void process(int alSourceId, SFXEngine.SpatialAudio spatial) {
-                                AL10.alSourcef(alSourceId, AL10.AL_GAIN, emitterSnap.finalGain());
-                                applySpeakerDspChain(alSourceId, emitterSnap);
+                                if (audio.isCurrent()) {
+                                    AL10.alSourcef(alSourceId, AL10.AL_GAIN, emitterSnap.finalGain());
+                                    applySpeakerDspChain(alSourceId, emitterSnap);
+                                }
                             }
 
                             @Override
                             public void reset(int alSourceId) {
-                                detachSpeakerDspChain(alSourceId);
+                                if (audio.isCurrent()) {
+                                    detachSpeakerDspChain(alSourceId);
+                                }
                             }
                         }
                 );
@@ -493,7 +536,7 @@ public final class WaterMedia3Backend {
         }
 
         private void runOffThreadSync(MediaPlayer mp, CinemaPlaybackState state) {
-            if (disposed.get() || this.player != mp) {
+            if (disposed.get() || currentPlayer() != mp) {
                 return;
             }
 
@@ -524,6 +567,27 @@ public final class WaterMedia3Backend {
             if (mp.waiting() || mp.loading() || mp.buffering()) {
                 lastBufferOrSeekWallMs = nowWall;
                 return;
+            }
+
+            if (pendingInitialSeek) {
+                if (isLive) {
+                    pendingInitialSeek = false;
+                } else if (mp.canSeek()) {
+                    long targetMs = state.computePositionMs(ClientClockSync.estimatedServerTimeMs());
+                    long durationMs = mp.duration();
+                    if (durationMs > 0L && durationMs != MediaPlayer.NO_DURATION) {
+                        targetMs = Math.min(targetMs, durationMs - 1L);
+                    }
+                    if (Math.abs(mp.time() - targetMs) > 120L && !mp.seek(targetMs)) {
+                        return;
+                    }
+                    lastBufferOrSeekWallMs = nowWall;
+                    pendingInitialSeek = false;
+                    mp.pause(!state.playing());
+                    return;
+                } else {
+                    return;
+                }
             }
 
             if (!isLive) {
@@ -615,19 +679,13 @@ public final class WaterMedia3Backend {
 
         private static void applyConfiguredQuality(MediaPlayer mp, String syncedQualityTier) {
             try {
-                String pref = (syncedQualityTier == null || syncedQualityTier.isBlank())
-                        ? NeoCinemaConfig.CLIENT.preferredQuality.get()
-                        : syncedQualityTier;
-                if ("720P".equalsIgnoreCase(pref)) {
-                    mp.quality(MediaQuality.MEDIUM); // height=720
-                    mp.scale(1280, 720);
-                } else if ("4K".equalsIgnoreCase(pref)) {
-                    mp.quality(MediaQuality.HIGHEST); // height=2160 (falls back to 1080P60/1080P+ when video is 1080p)
-                    mp.scale(3840, 2160);
-                } else {
-                    mp.quality(MediaQuality.HIGH); // height=1080 (1080P / 1080P60)
-                    mp.scale(1920, 1080);
-                }
+                VideoQualityTier tier = VideoQualityTier.resolve(syncedQualityTier);
+                mp.quality(switch (tier) {
+                    case HD -> MediaQuality.MEDIUM;
+                    case FULL_HD -> MediaQuality.HIGH;
+                    case UHD -> MediaQuality.HIGHEST;
+                });
+                mp.scale(tier.maxWidth, tier.maxHeight);
             } catch (Exception ignored) {
             }
         }
@@ -643,11 +701,10 @@ public final class WaterMedia3Backend {
             if (disposed.get()) {
                 return null;
             }
-            MediaPlayer mp = this.player;
-            if (mp == null) {
+            MediaPlayer mp = currentPlayer();
+            if (mp == null || pendingInitialSeek) {
                 return null;
             }
-            mp.displayTime(System.nanoTime());
             long texId = mp.texture();
             if (texId == MediaPlayer.NO_TEXTURE || texId <= 0L) {
                 return null;
@@ -666,58 +723,73 @@ public final class WaterMedia3Backend {
         }
 
         public int getVideoWidth() {
-            MediaPlayer mp = this.player;
-            if (mp == null) return 0;
-            int w = mp.width();
-            return w > 0 ? w : 0;
+            MediaPlayer mp = currentPlayer();
+            if (mp == null || mp.width() <= 0) return 0;
+            return mp.sourceWidth() > 0 ? mp.sourceWidth() : mp.width();
         }
 
         public int getVideoHeight() {
-            MediaPlayer mp = this.player;
-            if (mp == null) return 0;
-            int h = mp.height();
-            return h > 0 ? h : 0;
+            MediaPlayer mp = currentPlayer();
+            if (mp == null || mp.height() <= 0) return 0;
+            return mp.sourceHeight() > 0 ? mp.sourceHeight() : mp.height();
         }
 
         public boolean hasError() {
             return playbackError;
         }
 
-        public void closeCurrentAsync() {
-            MediaPlayer old = this.player;
-            this.player = null;
-            this.opening = false;
-            if (old != null || !sourceDirectFilters.isEmpty() || reverbSlotId != 0 || reverbEffectId != 0) {
-                this.executor.execute(() -> {
-                    if (old != null) {
-                        try {
-                            old.release();
-                        } catch (Exception ignored) {
-                        }
-                    }
-                    for (Integer fid : sourceDirectFilters.values()) {
-                        try {
-                            EXTEfx.alDeleteFilters(fid);
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                    sourceDirectFilters.clear();
-                    if (reverbSlotId != 0) {
-                        try {
-                            EXTEfx.alAuxiliaryEffectSloti(reverbSlotId, EXTEfx.AL_EFFECTSLOT_EFFECT, EXTEfx.AL_EFFECT_NULL);
-                            EXTEfx.alDeleteAuxiliaryEffectSlots(reverbSlotId);
-                        } catch (Throwable ignored) {
-                        }
-                        reverbSlotId = 0;
-                    }
-                    if (reverbEffectId != 0) {
-                        try {
-                            EXTEfx.alDeleteEffects(reverbEffectId);
-                        } catch (Throwable ignored) {
-                        }
-                        reverbEffectId = 0;
+        public synchronized void closeCurrentAsync() {
+            requestId++;
+            MediaPlayer old = player;
+            AudioContext audio = activeAudio;
+            player = null;
+            activeAudio = null;
+            opening = false;
+            pendingInitialSeek = false;
+            if (old != null) {
+                executor.execute(() -> {
+                    try {
+                        releasePlayer(old, audio);
+                    } finally {
+                        clearDsp(audio);
                     }
                 });
+            }
+        }
+
+        private void releasePlayer(MediaPlayer old, AudioContext audio) {
+            audio.detach();
+            try {
+                old.release();
+            } catch (RuntimeException ex) {
+                // ALEngine rejects its stale context. Minecraft already destroyed its OpenAL objects.
+                if (audio.isCurrent()) {
+                    LOGGER.debug("[NeoCinema] Failed to release the screen at {}", pos, ex);
+                }
+            }
+        }
+
+        private void clearDsp(AudioContext audio) {
+            try {
+                if (audio.isCurrent()) {
+                    for (int filter : sourceDirectFilters.values()) {
+                        EXTEfx.alDeleteFilters(filter);
+                    }
+                    if (reverbSlotId != 0) {
+                        EXTEfx.alDeleteAuxiliaryEffectSlots(reverbSlotId);
+                    }
+                    if (reverbEffectId != 0) {
+                        EXTEfx.alDeleteEffects(reverbEffectId);
+                    }
+                }
+            } catch (IllegalStateException ignored) {
+                // A sound reload can invalidate the context during cleanup.
+            } finally {
+                sourceDirectFilters.clear();
+                reverbSlotId = 0;
+                reverbEffectId = 0;
+                appliedReverbDecay = -1.0f;
+                appliedReverbGain = -1.0f;
             }
         }
 
@@ -726,6 +798,7 @@ public final class WaterMedia3Backend {
                 return;
             }
             closeCurrentAsync();
+            executor.shutdown();
             Minecraft.getInstance().execute(() -> {
                 if (textureLocation != null) {
                     try {

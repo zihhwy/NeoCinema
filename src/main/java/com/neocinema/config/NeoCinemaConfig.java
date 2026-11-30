@@ -104,6 +104,7 @@ public final class NeoCinemaConfig {
 
     public static final class Client {
         public final ModConfigSpec.BooleanValue enableRendering;
+        public final ModConfigSpec.DoubleValue projectorBeamIntensity;
         public final ModConfigSpec.DoubleValue clientVolumeMultiplier;
         public final ModConfigSpec.ConfigValue<String> preferredQuality;
         public final ModConfigSpec.ConfigValue<String> danmakuMode;
@@ -119,6 +120,9 @@ public final class NeoCinemaConfig {
             enableRendering = builder
                     .comment("Enable video decoding and 3D screen rendering on this client")
                     .define("enableRendering", true);
+            projectorBeamIntensity = builder
+                    .comment("Brightness of projector haze, lens glow and dust (0 disables the effect)")
+                    .defineInRange("projectorBeamIntensity", 1.0D, 0.0D, 2.0D);
             clientVolumeMultiplier = builder
                     .comment("Personal client volume multiplier for all cinema screens (0.0 = mute, 1.0 = 100%, 2.0 = 200%)")
                     .defineInRange("clientVolumeMultiplier", 1.0D, 0.0D, 2.0D);

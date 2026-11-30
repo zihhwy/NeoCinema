@@ -9,7 +9,6 @@ import com.neocinema.block.CinemaScreenBlockEntity;
 import com.neocinema.client.ClientCinemaManager;
 import com.neocinema.client.danmaku.ScreenDanmakuManager;
 import com.neocinema.client.video.ScreenVideoPlayer;
-import com.neocinema.client.video.WaterMedia3Backend;
 import com.neocinema.config.NeoCinemaConfig;
 import com.neocinema.sync.CinemaPlaybackState;
 import com.neocinema.sync.ClientClockSync;
@@ -26,7 +25,6 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
-import net.neoforged.fml.ModList;
 import org.joml.Matrix4f;
 
 import java.util.List;
@@ -53,10 +51,6 @@ public class CinemaScreenRenderer implements BlockEntityRenderer<CinemaScreenBlo
     @Override
     public void render(CinemaScreenBlockEntity blockEntity, float partialTick, PoseStack poseStack,
                        MultiBufferSource bufferSource, int packedLight, int packedOverlay) {
-        if (ModList.get().isLoaded("watermedia")) {
-            WaterMedia3Backend.recordRenderThread(Thread.currentThread());
-        }
-
         CinemaPlaybackState state = blockEntity.getSnapshot();
         BlockState blockState = blockEntity.getBlockState();
         Direction facing = blockState.hasProperty(CinemaScreenBlock.FACING)
@@ -87,11 +81,9 @@ public class CinemaScreenRenderer implements BlockEntityRenderer<CinemaScreenBlo
         };
         poseStack.mulPose(Axis.YP.rotationDegrees(yawDegrees));
         // Snap even-width screens cleanly onto whole Minecraft block boundaries to match CinemaScreenPartBlock collision
-        if (state.screenWidth() % 2 == 0) {
-            poseStack.translate(-0.5F, 0.0F, 0.0F);
-        }
+        poseStack.translate(CinemaScreenLayout.centerShift(state.screenWidth()), 0.0F, 0.0F);
         // Place front screen surface near the front face of the controller block plane (z = +0.46 from block center)
-        poseStack.translate(0.0F, 0.0F, 0.46F);
+        poseStack.translate(0.0F, 0.0F, CinemaScreenLayout.FRONT_OFFSET);
 
         float halfW = screenW * 0.5F;
         float border = 0.12F;
@@ -139,10 +131,11 @@ public class CinemaScreenRenderer implements BlockEntityRenderer<CinemaScreenBlo
         drawBox(frameConsumer, pose, ctrlShiftX - 0.30F, 0.15F, -0.44F, ctrlShiftX + 0.30F, 0.75F, -0.22F, structLight);
 
         // Inner viewable canvas bounds (inset inside the 3D steel bezel)
-        float innerX0 = -halfW + 0.06F;
-        float innerY0 = 0.06F;
-        float innerX1 = halfW - 0.06F;
-        float innerY1 = screenH - 0.06F;
+        CinemaScreenLayout canvas = CinemaScreenLayout.canvas(state);
+        float innerX0 = canvas.left();
+        float innerY0 = canvas.bottom();
+        float innerX1 = canvas.right();
+        float innerY1 = canvas.top();
         float innerW = Math.max(0.1F, innerX1 - innerX0);
         float innerH = Math.max(0.1F, innerY1 - innerY0);
 
@@ -159,30 +152,10 @@ public class CinemaScreenRenderer implements BlockEntityRenderer<CinemaScreenBlo
         if (state.hasPlayableStream() && videoTex != null && videoPlayer != null
                 && videoPlayer.getVideoWidth() > 0 && videoPlayer.getVideoHeight() > 0
                 && !videoPlayer.isSuspendedByDistance()) {
-            float vx0 = innerX0;
-            float vy0 = innerY0;
-            float vx1 = innerX1;
-            float vy1 = innerY1;
-
-            if (state.keepAspectRatio()) {
-                float screenAspect = innerW / innerH;
-                float videoAspect = (float) videoPlayer.getVideoWidth() / (float) videoPlayer.getVideoHeight();
-                if (videoAspect > screenAspect) {
-                    float fittedH = innerW / videoAspect;
-                    float padY = (innerH - fittedH) * 0.5F;
-                    vy0 = innerY0 + padY;
-                    vy1 = innerY1 - padY;
-                } else if (videoAspect < screenAspect) {
-                    float fittedW = innerH * videoAspect;
-                    float padX = (innerW - fittedW) * 0.5F;
-                    vx0 = innerX0 + padX;
-                    vx1 = innerX1 - padX;
-                }
-            }
-
-            // entitySolid enables OpenGL backface culling -> 100% invisible from behind the screen!
-            VertexConsumer videoConsumer = bufferSource.getBuffer(RenderType.entitySolid(videoTex));
-            drawFrontQuad(videoConsumer, pose, vx0, vy0, vx1, vy1, 0.009F,
+            CinemaScreenLayout picture = canvas.fit(state, videoPlayer.getVideoWidth(), videoPlayer.getVideoHeight());
+            VertexConsumer videoConsumer = bufferSource.getBuffer(CinemaRenderTypes.video(videoTex));
+            drawFrontQuad(videoConsumer, pose, picture.left(), picture.bottom(), picture.right(), picture.top(),
+                    CinemaScreenLayout.VIDEO_DEPTH,
                     0.0F, 1.0F, 1.0F, 0.0F, LightTexture.FULL_BRIGHT);
             renderedVideo = true;
         }

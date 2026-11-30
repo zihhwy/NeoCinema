@@ -1,4 +1,10 @@
 {
+  "block.neocinema.cinema_projector": "Cinema Projector",
+  "message.neocinema.projector.unpaired": "Pair a Cinema Remote with the screen, then use it on the projector.",
+  "message.neocinema.projector.paired": "Projector linked to screen at %s.",
+  "message.neocinema.projector.missing": "The screen must be loaded in this dimension. Pair the remote again if the screen moved.",
+  "message.neocinema.projector.aim": "Place the projector in front of the screen, facing it, within %s blocks.",
+  "message.neocinema.projector.permission": "You do not have permission to link this projector.",
   "itemGroup.neocinema": "NeoCinema",
   "block.neocinema.cinema_screen": "Cinema Screen Controller",
   "block.neocinema.cinema_screen_part": "Cinema Screen Panel",

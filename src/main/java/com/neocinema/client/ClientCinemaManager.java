@@ -6,7 +6,9 @@ import com.neocinema.block.CinemaScreenBlockEntity;
 import com.neocinema.client.danmaku.ScreenDanmakuManager;
 import com.neocinema.client.gui.CinemaAmplifierScreen;
 import com.neocinema.client.gui.CinemaControlScreen;
+import com.neocinema.client.render.CinemaProjectorRenderer;
 import com.neocinema.client.render.CinemaScreenRenderer;
+import com.neocinema.client.video.CinemaAudioOutput;
 import com.neocinema.client.video.ClientBiliAuthManager;
 import com.neocinema.client.video.ScreenVideoPlayer;
 import com.neocinema.network.ClientPacketHandler;
@@ -27,6 +29,7 @@ import net.neoforged.fml.event.lifecycle.FMLClientSetupEvent;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.EntityRenderersEvent;
+import net.neoforged.neoforge.client.event.sound.SoundEngineLoadEvent;
 import net.neoforged.neoforge.event.level.LevelEvent;
 import net.neoforged.neoforge.network.PacketDistributor;
 
@@ -183,8 +186,14 @@ public final class ClientCinemaManager implements ClientPacketHandler {
         }
 
         @SubscribeEvent
+        public static void onSoundEngineLoad(SoundEngineLoadEvent event) {
+            CinemaAudioOutput.onSoundEngineLoad();
+        }
+
+        @SubscribeEvent
         public static void onRegisterRenderers(EntityRenderersEvent.RegisterRenderers event) {
             event.registerBlockEntityRenderer(ModRegistries.CINEMA_SCREEN_BE.get(), CinemaScreenRenderer::new);
+            event.registerBlockEntityRenderer(ModRegistries.CINEMA_PROJECTOR_BE.get(), CinemaProjectorRenderer::new);
         }
     }
 

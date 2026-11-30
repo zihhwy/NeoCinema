@@ -1,0 +1,145 @@
+{
+  "parent": "minecraft:block/block",
+  "textures": {
+    "particle": "neocinema:block/amplifier_side",
+    "side": "neocinema:block/amplifier_side",
+    "top": "neocinema:block/amplifier_top",
+    "front": "neocinema:block/projector_front",
+    "lens": "neocinema:block/projector_lens",
+    "rim": "neocinema:block/projector_rim",
+    "reel": "neocinema:block/projector_reel"
+  },
+  "elements": [
+    {
+      "from": [2, 2, 3],
+      "to": [14, 11, 14],
+      "faces": {
+        "north": { "texture": "#front", "uv": [0, 0, 16, 16] },
+        "south": { "texture": "#side" },
+        "west": { "texture": "#side" },
+        "east": { "texture": "#side" },
+        "up": { "texture": "#top" },
+        "down": { "texture": "#side" }
+      }
+    },
+    {
+      "from": [5, 4, 1.5],
+      "to": [11, 10, 3],
+      "faces": {
+        "north": { "texture": "#rim" },
+        "south": { "texture": "#rim" },
+        "west": { "texture": "#rim" },
+        "east": { "texture": "#rim" },
+        "up": { "texture": "#rim" },
+        "down": { "texture": "#rim" }
+      }
+    },
+    {
+      "from": [6, 5, 1],
+      "to": [10, 9, 1.5],
+      "faces": {
+        "north": { "texture": "#lens", "uv": [0, 0, 16, 16] },
+        "south": { "texture": "#rim" },
+        "west": { "texture": "#rim" },
+        "east": { "texture": "#rim" },
+        "up": { "texture": "#rim" },
+        "down": { "texture": "#rim" }
+      }
+    },
+    {
+      "from": [3, 0, 4],
+      "to": [13, 2, 13],
+      "faces": {
+        "north": { "texture": "#side" },
+        "south": { "texture": "#side" },
+        "west": { "texture": "#side" },
+        "east": { "texture": "#side" },
+        "up": { "texture": "#side" },
+        "down": { "texture": "#side" }
+      }
+    },
+    {
+      "from": [6, 11, 3],
+      "to": [10, 12, 13],
+      "faces": {
+        "north": { "texture": "#rim" },
+        "south": { "texture": "#rim" },
+        "west": { "texture": "#rim" },
+        "east": { "texture": "#rim" },
+        "up": { "texture": "#rim" },
+        "down": { "texture": "#rim" }
+      }
+    },
+    {
+      "from": [6, 13, 7],
+      "to": [10, 15, 14],
+      "faces": {
+        "north": { "texture": "#rim" },
+        "south": { "texture": "#rim" },
+        "west": { "texture": "#rim" },
+        "east": { "texture": "#rim" },
+        "up": { "texture": "#rim" },
+        "down": { "texture": "#rim" }
+      }
+    },
+    {
+      "from": [6, 12, 8],
+      "to": [10, 16, 13],
+      "faces": {
+        "north": { "texture": "#rim" },
+        "south": { "texture": "#rim" },
+        "west": { "texture": "#reel", "uv": [0, 0, 16, 16] },
+        "east": { "texture": "#reel", "uv": [0, 0, 16, 16] },
+        "up": { "texture": "#rim" },
+        "down": { "texture": "#rim" }
+      }
+    },
+    {
+      "from": [6, 12, 2],
+      "to": [10, 14, 8],
+      "faces": {
+        "north": { "texture": "#rim" },
+        "south": { "texture": "#rim" },
+        "west": { "texture": "#rim" },
+        "east": { "texture": "#rim" },
+        "up": { "texture": "#rim" },
+        "down": { "texture": "#rim" }
+      }
+    },
+    {
+      "from": [6, 11, 3],
+      "to": [10, 15, 7],
+      "faces": {
+        "north": { "texture": "#rim" },
+        "south": { "texture": "#rim" },
+        "west": { "texture": "#reel", "uv": [0, 0, 16, 16] },
+        "east": { "texture": "#reel", "uv": [0, 0, 16, 16] },
+        "up": { "texture": "#rim" },
+        "down": { "texture": "#rim" }
+      }
+    }
+  ],
+  "display": {
+    "gui": {
+      "rotation": [30, 225, 0],
+      "translation": [0, 0, 0],
+      "scale": [0.75, 0.75, 0.75]
+    },
+    "ground": {
+      "translation": [0, 3, 0],
+      "scale": [0.33, 0.33, 0.33]
+    },
+    "fixed": {
+      "scale": [0.57, 0.57, 0.57]
+    },
+    "firstperson_righthand": {
+      "rotation": [0, 135, 0],
+      "scale": [0.45, 0.45, 0.45]
+    },
+    "thirdperson_righthand": {
+      "rotation": [75, 45, 0],
+      "translation": [0, 2, 0],
+      "scale": [0.4, 0.4, 0.4]
+    }
+  }
+}

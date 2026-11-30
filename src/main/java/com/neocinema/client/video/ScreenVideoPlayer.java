@@ -49,8 +49,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class ScreenVideoPlayer {
     private static final Logger LOGGER = LogUtils.getLogger();
-    private static final int MAX_VIDEO_WIDTH = 1920;
-    private static final int MAX_VIDEO_HEIGHT = 1080;
 
     private static final ExecutorService MEDIA_CONTROL_EXECUTOR = Executors.newSingleThreadExecutor(
             r -> {
@@ -66,7 +64,9 @@ public final class ScreenVideoPlayer {
     private WaterMedia3Backend.Instance wm3Instance;
 
     // Fallback backend: LibVLC
-    private EmbeddedMediaPlayer vlcPlayer;
+    private volatile EmbeddedMediaPlayer vlcPlayer;
+    private volatile VideoQualityTier vlcQuality = VideoQualityTier.FULL_HD;
+    private VideoQualityTier requestedVlcQuality;
     private final Object bufferLock = new Object();
     private ByteBuffer frontBuffer;
     private ByteBuffer backBuffer;
@@ -82,6 +82,7 @@ public final class ScreenVideoPlayer {
     private String loadedAudioSlaveUrl = "";
     private String loadedQualityTier = "";
     private long loadedLiveAnchorMs = -1L;
+    private long loadedAudioOutputRevision = -1L;
     private volatile boolean forceReloadNextTick = false;
 
     public void requestForceReload() {
@@ -150,22 +151,26 @@ public final class ScreenVideoPlayer {
             return;
         }
 
+        long audioOutputRevision = CinemaAudioOutput.revision();
+        boolean audioOutputChanged = loadedAudioOutputRevision != audioOutputRevision;
+
         // --- Backend 1: Native WATERMeDIA 3.0 (No VLC required!) ---
         if (isWaterMedia3Available()) {
             if (wm3Instance == null) {
-                wm3Instance = new WaterMedia3Backend.Instance(pos, MEDIA_CONTROL_EXECUTOR);
+                wm3Instance = new WaterMedia3Backend.Instance(pos);
             }
             boolean liveReloadRequested = state.live() && state.playing()
                     && loadedLiveAnchorMs > 0L && loadedLiveAnchorMs != state.anchorServerTimeMs();
             boolean qualityChanged = !loadedQualityTier.isEmpty() && !loadedQualityTier.equalsIgnoreCase(state.qualityTier());
             boolean forceReload = this.forceReloadNextTick || qualityChanged;
-            if (!effectiveUrl.equals(loadedEffectiveUrl) || liveReloadRequested || forceReload) {
+            if (!effectiveUrl.equals(loadedEffectiveUrl) || liveReloadRequested || forceReload || audioOutputChanged) {
                 this.forceReloadNextTick = false;
                 loadedEffectiveUrl = effectiveUrl;
                 loadedAudioSlaveUrl = state.audioSlaveUrl();
                 loadedQualityTier = state.qualityTier();
                 loadedLiveAnchorMs = state.anchorServerTimeMs();
-                wm3Instance.openAsync(effectiveUrl, state, forceReload);
+                loadedAudioOutputRevision = audioOutputRevision;
+                wm3Instance.openAsync(effectiveUrl, state, forceReload || liveReloadRequested, audioOutputRevision);
                 return;
             }
             List<SoundOcclusionHelper.EmitterState> emitters = SoundOcclusionHelper.buildEmitters(
@@ -182,7 +187,12 @@ public final class ScreenVideoPlayer {
             return;
         }
 
-        if (!effectiveUrl.equals(loadedEffectiveUrl) || !state.audioSlaveUrl().equals(loadedAudioSlaveUrl)) {
+        VideoQualityTier quality = VideoQualityTier.resolve(state.qualityTier());
+        if (!effectiveUrl.equals(loadedEffectiveUrl) || !state.audioSlaveUrl().equals(loadedAudioSlaveUrl)
+                || audioOutputChanged || requestedVlcQuality != quality) {
+            requestedVlcQuality = quality;
+            boolean reopenVlcOutput = audioOutputChanged && loadedAudioOutputRevision >= 0L;
+            loadedAudioOutputRevision = audioOutputRevision;
             loadedEffectiveUrl = effectiveUrl;
             loadedAudioSlaveUrl = state.audioSlaveUrl();
             vlcReportedDuration = false;
@@ -192,7 +202,7 @@ public final class ScreenVideoPlayer {
             lastAppliedVolume = -1;
 
             long initialTargetMs = state.computePositionMs(ClientClockSync.estimatedServerTimeMs());
-            startVlcStreamAsync(effectiveUrl, state, initialTargetMs);
+            startVlcStreamAsync(effectiveUrl, state, initialTargetMs, reopenVlcOutput, quality);
             return;
         }
 
@@ -306,12 +316,14 @@ public final class ScreenVideoPlayer {
         player.events().addMediaPlayerEventListener(new MediaPlayerEventAdapter() {
             @Override
             public void error(MediaPlayer mp) {
+                if (vlcPlayer != player) return;
                 vlcPlaybackError = true;
                 LOGGER.warn("[NeoCinema] VLC playback error at {} for URL {}", pos, loadedEffectiveUrl);
             }
 
             @Override
             public void playing(MediaPlayer mp) {
+                if (vlcPlayer != player) return;
                 vlcMediaOpened = true;
                 vlcPlaybackError = false;
             }
@@ -330,11 +342,21 @@ public final class ScreenVideoPlayer {
         }
     }
 
-    private void startVlcStreamAsync(String effectiveUrl, CinemaPlaybackState state, long startPosMs) {
+    private void startVlcStreamAsync(String effectiveUrl, CinemaPlaybackState state, long startPosMs,
+                                     boolean reopenAudioOutput, VideoQualityTier quality) {
         this.mediaStartWallMs = System.currentTimeMillis();
         this.lastHardSeekWallMs = this.mediaStartWallMs;
         MEDIA_CONTROL_EXECUTOR.execute(() -> {
             if (disposed) return;
+            EmbeddedMediaPlayer oldPlayer = vlcPlayer;
+            if (reopenAudioOutput && oldPlayer != null) {
+                vlcPlayer = null;
+                try {
+                    oldPlayer.release();
+                } catch (RuntimeException ex) {
+                    LOGGER.debug("[NeoCinema] Failed to release the previous VLC output", ex);
+                }
+            }
             ensureVlcCreated();
             if (vlcPlayer == null) return;
 
@@ -363,7 +385,7 @@ public final class ScreenVideoPlayer {
             }
             int caching = NeoCinemaConfig.CLIENT.networkCachingMs.get();
             options.add(":network-caching=" + caching);
-            if (startPosMs > 500L) {
+            if (!state.live() && startPosMs > 500L) {
                 options.add(String.format(java.util.Locale.ROOT, ":start-time=%.2f", startPosMs / 1000.0D));
             }
             if (!state.audioSlaveUrl().isBlank()) {
@@ -379,6 +401,7 @@ public final class ScreenVideoPlayer {
                 options.add(":input-repeat=65535");
             }
 
+            vlcQuality = quality;
             if (state.playing()) {
                 vlcPlayer.media().play(playUrl, options.toArray(String[]::new));
             } else {
@@ -646,8 +669,9 @@ public final class ScreenVideoPlayer {
         public BufferFormat getBufferFormat(int sourceWidth, int sourceHeight) {
             int targetW = sourceWidth;
             int targetH = sourceHeight;
-            if (targetW > MAX_VIDEO_WIDTH || targetH > MAX_VIDEO_HEIGHT) {
-                double scale = Math.min((double) MAX_VIDEO_WIDTH / targetW, (double) MAX_VIDEO_HEIGHT / targetH);
+            VideoQualityTier quality = vlcQuality;
+            if (targetW > quality.maxWidth || targetH > quality.maxHeight) {
+                double scale = Math.min((double) quality.maxWidth / targetW, (double) quality.maxHeight / targetH);
                 targetW = Math.max(2, ((int) Math.round(targetW * scale)) & ~1);
                 targetH = Math.max(2, ((int) Math.round(targetH * scale)) & ~1);
             }
@@ -673,7 +697,8 @@ public final class ScreenVideoPlayer {
     private final class RgbaRenderCallback implements RenderCallback {
         @Override
         public void display(MediaPlayer mediaPlayer, ByteBuffer[] nativeBuffers, BufferFormat bufferFormat) {
-            if (disposed || nativeBuffers == null || nativeBuffers.length == 0 || nativeBuffers[0] == null) {
+            if (disposed || !vlcMediaOpened || mediaPlayer != vlcPlayer || nativeBuffers == null
+                    || nativeBuffers.length == 0 || nativeBuffers[0] == null) {
                 return;
             }
             ByteBuffer src = nativeBuffers[0];

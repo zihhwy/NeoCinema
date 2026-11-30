@@ -1,5 +1,6 @@
 package com.neocinema.item;
 
+import com.neocinema.block.CinemaProjectorBlock;
 import com.neocinema.block.CinemaScreenBlock;
 import com.neocinema.block.CinemaScreenBlockEntity;
 import com.neocinema.block.CinemaScreenPartBlock;
@@ -50,6 +51,16 @@ public class CinemaRemoteItem extends Item {
     }
 
     @Override
+    public InteractionResult onItemUseFirst(ItemStack stack, UseOnContext context) {
+        var block = context.getLevel().getBlockState(context.getClickedPos()).getBlock();
+        if (block instanceof CinemaScreenBlock || block instanceof CinemaScreenPartBlock
+                || block instanceof CinemaProjectorBlock) {
+            return useOn(context);
+        }
+        return InteractionResult.PASS;
+    }
+
+    @Override
     public InteractionResult useOn(UseOnContext context) {
         Level level = context.getLevel();
         BlockPos clickedPos = context.getClickedPos();
@@ -80,6 +91,23 @@ public class CinemaRemoteItem extends Item {
                         "§a✔ 遥控器已成功配对放映幕布 §f[" + targetControllerPos.toShortString() + "] §7(右键远程打开面板 / Shift+右键快捷暂停)"),
                         true
                 );
+            }
+            return InteractionResult.sidedSuccess(level.isClientSide);
+        }
+
+        if (state.getBlock() instanceof CinemaProjectorBlock) {
+            if (!level.isClientSide) {
+                ItemStack stack = context.getItemInHand();
+                CompoundTag tag = stack.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).copyTag();
+                boolean paired = isPaired(stack);
+                if (paired && !level.dimension().location().toString().equals(tag.getString(TAG_DIM))) {
+                    player.displayClientMessage(Component.translatable("message.neocinema.projector.missing"), true);
+                } else {
+                    BlockPos screenPos = paired
+                            ? new BlockPos(tag.getInt(TAG_X), tag.getInt(TAG_Y), tag.getInt(TAG_Z))
+                            : null;
+                    CinemaProjectorBlock.pair(level, clickedPos, player, screenPos);
+                }
             }
             return InteractionResult.sidedSuccess(level.isClientSide);
         }

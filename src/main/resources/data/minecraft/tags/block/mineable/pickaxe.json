@@ -1,6 +1,7 @@
 {
   "replace": false,
   "values": [
-    "neocinema:cinema_screen"
+    "neocinema:cinema_screen",
+    "neocinema:cinema_projector"
   ]
 }
